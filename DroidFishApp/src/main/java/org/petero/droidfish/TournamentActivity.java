@@ -5417,7 +5417,8 @@ public final class TournamentActivity extends Activity {
             return;
         }
         int oldPly = Math.max(0, mirrorPly);
-        animateGameStep(mirrorBoard, positions, oldPly, target);
+        ArrayList<String> reviewSans = currentMirrorSanMoves(null);
+        animateGameStep(mirrorBoard, positions, reviewSans, oldPly, target);
         if (!mirrorReplayMode && target >= positions.size() - 1) {
             mirrorPly = -1;
             mirrorBoard.setPosition(new Position(latestPosition));
@@ -7186,27 +7187,47 @@ public final class TournamentActivity extends Activity {
     private void loadGameViewerPgn(Uri uri) {
         new Thread(() -> {
             try {
-                StringBuilder sb=new StringBuilder();
-                try(InputStream in=getContentResolver().openInputStream(uri)) { if(in==null) throw new IOException("Could not open PGN"); byte[] buf=new byte[8192]; int n; while((n=in.read(buf))>0) sb.append(new String(buf,0,n,java.nio.charset.StandardCharsets.UTF_8)); }
-                String pgn=sb.toString();
-                GameTree tree=new GameTree(null); org.petero.droidfish.PGNOptions options=new org.petero.droidfish.PGNOptions(); options.imp.comments=true; options.imp.variations=false; options.imp.nag=true;
-                if(!tree.readPGN(pgn,options)) throw new IOException("No valid chess game found in this PGN");
-                while(!tree.currentNode.equals(tree.rootNode)) tree.goBack();
-                ArrayList<String> moves=extractViewerMoves(pgn);
-                ArrayList<Position> positions=new ArrayList<>(); positions.add(new Position(tree.currentPos));
-                for(int i=0;i<moves.size() && i<2000;i++) { tree.goForward(-1); positions.add(new Position(tree.currentPos)); }
-                ArrayList<String> comments=extractViewerComments(pgn);
-                while(moves.size()>positions.size()-1) moves.remove(moves.size()-1);
-                while(moves.size()<positions.size()-1) moves.add("?");
-                while(comments.size()<positions.size()-1) comments.add("");
-                final GameTree finalTree=tree; final ArrayList<Position> finalPositions=positions; final ArrayList<String> finalComments=comments; final ArrayList<String> finalMoves=moves; final String finalPgn=pgn;
+                StringBuilder sb = new StringBuilder();
+                try (InputStream in = getContentResolver().openInputStream(uri)) {
+                    if (in == null) throw new IOException("Could not open PGN");
+                    byte[] buffer = new byte[8192];
+                    int count;
+                    while ((count = in.read(buffer)) > 0)
+                        sb.append(new String(buffer, 0, count, java.nio.charset.StandardCharsets.UTF_8));
+                }
+                String pgn = sb.toString();
+                MirrorPgnHistory history = readMirrorPgnHistory(pgn);
+                if (history.positions.isEmpty()) throw new IOException("No valid chess game found in this PGN");
+                int plyCount = Math.min(2000, Math.min(history.moves.size(), history.positions.size() - 1));
+                ArrayList<Position> positions = new ArrayList<>(history.positions.subList(0, plyCount + 1));
+                ArrayList<String> moves = new ArrayList<>(history.moves.subList(0, plyCount));
+                ArrayList<String> comments = new ArrayList<>();
+                for (int i = 0; i < plyCount; i++)
+                    comments.add(i < history.comments.size() ? history.comments.get(i) : "");
+                GameTree viewerTree = new GameTree(null);
+                PGNOptions viewerOptions = new PGNOptions();
+                viewerOptions.imp.comments = true;
+                viewerOptions.imp.variations = false;
+                viewerOptions.imp.nag = true;
+                if (!viewerTree.readPGN(pgn, viewerOptions))
+                    throw new IOException("Could not build the PGN review tree");
+                while (!viewerTree.currentNode.equals(viewerTree.rootNode)) viewerTree.goBack();
                 runOnUiThread(() -> {
-                    gameViewerTree=finalTree; gameViewerPositions.clear(); gameViewerPositions.addAll(finalPositions); gameViewerComments.clear(); gameViewerComments.addAll(finalComments); gameViewerMoves.clear(); gameViewerMoves.addAll(finalMoves); gameViewerPgn=finalPgn; gameViewerPly=0;
-                    setContentView(gameViewerView); renderGameViewerPly(); if(gameViewerAnalysisOn && !gameViewerEngineId.isEmpty()) startGameViewerAnalysis();
-                    Toast.makeText(this,"PGN loaded · "+Math.max(0,gameViewerPositions.size()-1)+" plies",Toast.LENGTH_SHORT).show();
+                    gameViewerTree = viewerTree;
+                    gameViewerPositions.clear(); gameViewerPositions.addAll(positions);
+                    gameViewerComments.clear(); gameViewerComments.addAll(comments);
+                    gameViewerMoves.clear(); gameViewerMoves.addAll(moves);
+                    gameViewerPgn = pgn; gameViewerPly = 0;
+                    setContentView(gameViewerView);
+                    renderGameViewerPly();
+                    if (gameViewerAnalysisOn && !gameViewerEngineId.isEmpty()) startGameViewerAnalysis();
+                    Toast.makeText(this, "PGN loaded · " + plyCount + " plies", Toast.LENGTH_SHORT).show();
                 });
-            } catch(Exception e) { runOnUiThread(() -> Toast.makeText(this,"Could not load PGN: "+e.getMessage(),Toast.LENGTH_LONG).show()); }
-        },"game-viewer-pgn-loader").start();
+            } catch (Exception error) {
+                runOnUiThread(() -> Toast.makeText(this, "Could not load PGN: " + error.getMessage(),
+                        Toast.LENGTH_LONG).show());
+            }
+        }, "game-viewer-pgn-loader").start();
     }
 
     private ArrayList<String> extractViewerComments(String pgn) {
@@ -7226,7 +7247,7 @@ public final class TournamentActivity extends Activity {
         if (gameViewerPositions.isEmpty()) return;
         int oldPly = gameViewerPly;
         int targetPly = Math.max(0, Math.min(ply, gameViewerPositions.size() - 1));
-        animateGameStep(gameViewerBoard, gameViewerPositions, oldPly, targetPly);
+        animateGameStep(gameViewerBoard, gameViewerPositions, gameViewerMoves, oldPly, targetPly);
         gameViewerPly = targetPly;
         renderGameViewerPly();
         if (gameViewerAnalysisOn && !gameViewerEngineId.isEmpty()) startGameViewerAnalysis();
@@ -7398,19 +7419,36 @@ public final class TournamentActivity extends Activity {
     }
 
     private void animateGameStep(ChessBoardPlay board, ArrayList<Position> positions,
-                                 int oldPly, int targetPly) {
+                                 ArrayList<String> sanMoves, int oldPly, int targetPly) {
         if (board == null || positions == null ||
                 Math.abs(targetPly - oldPly) != 1 || oldPly < 0 || targetPly < 0 ||
                 oldPly >= positions.size() || targetPly >= positions.size()) return;
         int durationMs = moveAnimationDurationMs();
         if (durationMs <= 0) return;
-        if (targetPly > oldPly) {
-            Move move = findMoveBetweenPositions(positions.get(oldPly), positions.get(targetPly));
-            if (move != null) board.setAnimMove(positions.get(oldPly), move, true, durationMs);
-        } else {
-            Move move = findMoveBetweenPositions(positions.get(targetPly), positions.get(oldPly));
-            if (move != null) board.setAnimMove(positions.get(targetPly), move, false, durationMs);
+        int moveIndex = Math.min(oldPly, targetPly);
+        Position before = positions.get(moveIndex);
+        Position after = positions.get(moveIndex + 1);
+        Move move = null;
+        // Use the move already parsed from this game's PGN. This avoids a second
+        // legal-move enumeration on every review step and handles late-game SAN,
+        // promotions, en-passant and castling using the same main line as replay.
+        if (sanMoves != null && moveIndex < sanMoves.size()) {
+            String san = sanMoves.get(moveIndex);
+            if (san != null && !san.trim().isEmpty() && !"?".equals(san.trim())) {
+                try {
+                    Move parsed = TextIO.stringToMove(new Position(before), san.trim());
+                    if (parsed != null) {
+                        Position check = new Position(before);
+                        check.makeMove(parsed, new org.petero.droidfish.gamelogic.UndoInfo());
+                        if (samePosition(check, after)) move = parsed;
+                    }
+                } catch (RuntimeException ignored) { }
+            }
         }
+        // Preserve compatibility with an incomplete live-PGN snapshot or a SAN
+        // token the importer could not normalize; this is a display-only fallback.
+        if (move == null) move = findMoveBetweenPositions(before, after);
+        if (move != null) board.setAnimMove(before, move, targetPly > oldPly, durationMs);
     }
 
     private String[] extractPgnNames(String pgn) {
@@ -7566,6 +7604,7 @@ public final class TournamentActivity extends Activity {
                         // Activity underneath it so the current game and engine state survive.
                         if (runner != null && !runner.isPaused()) {
                             runner.pause();
+                            stopTournamentForegroundProtection();
                             freezeTournamentElapsedClock();
                             freezeEventElapsedClock();
                             autoPaused = true;
@@ -9909,6 +9948,7 @@ public final class TournamentActivity extends Activity {
             if (failedRunner != null) {
                 try { failedRunner.stop(); } catch (RuntimeException ignored) { }
             }
+            stopTournamentForegroundProtection();
             if (startButton != null) startButton.setEnabled(true);
             if (resumeButton != null) resumeButton.setEnabled(true);
             if (stopButton != null) stopButton.setEnabled(false);
@@ -10717,6 +10757,28 @@ public final class TournamentActivity extends Activity {
                 .show();
     }
 
+    /** Keep the app process at foreground priority while its tournament runner is active. */
+    private void startTournamentForegroundProtection() {
+        Intent service = new Intent(this, TournamentKeepAliveService.class);
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O)
+                startForegroundService(service);
+            else
+                startService(service);
+        } catch (RuntimeException error) {
+            TournamentDiagnostics.recordError("PROCESS", "foreground_service_start_failed", error);
+            Toast.makeText(this, "Android could not enable tournament process protection: " +
+                    error.getMessage(), Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void stopTournamentForegroundProtection() {
+        try { stopService(new Intent(this, TournamentKeepAliveService.class)); }
+        catch (RuntimeException error) {
+            TournamentDiagnostics.recordError("PROCESS", "foreground_service_stop_failed", error);
+        }
+    }
+
     private void launchTournament(final TournamentManager tournament) {
         if (tournamentLoadInProgress) {
             Toast.makeText(this, "Tournament preparation is already running", Toast.LENGTH_SHORT).show();
@@ -11278,6 +11340,17 @@ public final class TournamentActivity extends Activity {
                     });
                 });
             }
+            @Override public void onGameRecovered(TournamentManager.Pairing pairing, int restoredPlies) {
+                String message = "Recovered Game " + (pairing.index + 1) + " at ply " + restoredPlies;
+                if (tournament.timeMode() == TournamentManager.TimeMode.CLOCK ||
+                        tournament.timeMode() == TournamentManager.TimeMode.MOVE_PERIOD)
+                    message += " · clocks restored from last completed move";
+                else
+                    message += " · position restored from last completed move";
+                final String recoveryMessage = message;
+                runOnUiThread(() -> Toast.makeText(TournamentActivity.this,
+                        recoveryMessage, Toast.LENGTH_LONG).show());
+            }
             @Override public void onPositionChanged(Position position, boolean whiteToMove,
                                                     long whiteTimeMs, long blackTimeMs,
                                                     String whiteName, String blackName, String pgnMoves) {
@@ -11571,6 +11644,7 @@ public final class TournamentActivity extends Activity {
                 });
             }
             @Override public void onTournamentFinished() {
+                stopTournamentForegroundProtection();
                 freezeTournamentElapsedClock();
                 String finalStandings = null;
                 try { finalStandings = formatStandings(tournament, tournament.standings(), tournament.engines()); }
@@ -11601,6 +11675,7 @@ public final class TournamentActivity extends Activity {
                 });
             }
             @Override public void onError(String message, Throwable error) {
+                stopTournamentForegroundProtection();
                 runOnUiThread(() -> {
                     String userMessage = "Tournament error: " + message + (error == null ? "" : " (" + error.getMessage() + ")");
                     statusText.setText(userMessage);
@@ -11656,6 +11731,7 @@ public final class TournamentActivity extends Activity {
         try { evalDrawScore = Double.parseDouble(evalDrawScoreInput.getText().toString().trim()); } catch (RuntimeException ignored) { }
         try { evalDrawCondition = Integer.parseInt(evalDrawConditionInput.getText().toString().trim()); } catch (RuntimeException ignored) { }
         runner.configureEvaluationDrawRule(evalDrawScore, evalDrawCondition);
+        startTournamentForegroundProtection();
         runner.start();
         // Start both interval clocks with the runner, even when the timer settings
         // were configured before a tournament existed (the old code left the play
@@ -11791,6 +11867,7 @@ public final class TournamentActivity extends Activity {
         final TournamentRunner oldRunner = runner;
         if (oldRunner == null) { setContentView(playView); return; }
         oldRunner.pause();
+        stopTournamentForegroundProtection();
         if (stopButton != null) stopButton.setEnabled(false);
         if (statusText != null) statusText.setText("Saving tournament in background…");
         TOURNAMENT_LIFECYCLE_EXECUTOR.execute(() -> {
@@ -11814,6 +11891,7 @@ public final class TournamentActivity extends Activity {
             runOnUiThread(() -> {
                 if (saveFailure == null) {
                     if (runner == oldRunner) runner = null;
+                    stopTournamentForegroundProtection();
                     if (savedTournament != null) activeTournamentManager = savedTournament;
                     if (startButton != null) startButton.setEnabled(true);
                     if (resumeButton != null) resumeButton.setEnabled(true);
@@ -11954,6 +12032,7 @@ public final class TournamentActivity extends Activity {
 
     private void togglePauseResume() {
         if (runner == null || runner.isStopped()) {
+            stopTournamentForegroundProtection();
             if (runner != null) runner = null;
             updateTournamentPlayPauseControls();
             if (!savedTournamentReviewMode && activeTournamentManager != null && !activeTournamentManager.isComplete())
@@ -11979,11 +12058,13 @@ public final class TournamentActivity extends Activity {
             if (heatPlayDurationMs > 0L) heatCycleEnabled = true;
             if (heatCycleEnabled) heatLastResumeNs = System.nanoTime();
             runner.resume();
+            startTournamentForegroundProtection();
             autoPaused = false;
             updateTournamentPlayPauseControls();
             moveStatusText.setText("Resuming tournament…");
         } else {
             runner.pause();
+            stopTournamentForegroundProtection();
             freezeTournamentElapsedClock();
             freezeEventElapsedClock();
             heatLastResumeNs = 0L;
@@ -12141,6 +12222,7 @@ public final class TournamentActivity extends Activity {
     private void stopTournament() {
         heatCycleEnabled = false; heatCooling = false; heatLastResumeNs = 0L; freezeEventElapsedClock();
         if (runner != null) { runner.stop(); runner = null; }
+        stopTournamentForegroundProtection();
         statusText.setText("Tournament stopped. Completed results are saved.");
         if (moveStatusText != null) moveStatusText.setText("TOURNAMENT STOPPED");
         startButton.setEnabled(true); resumeButton.setEnabled(true); stopButton.setEnabled(runner != null);
@@ -12150,6 +12232,7 @@ public final class TournamentActivity extends Activity {
     @Override public void onBackPressed() {
         if (runner != null) {
             if (!runner.isPaused()) runner.pause();
+            stopTournamentForegroundProtection();
             autoPaused = true;
             updateTournamentPlayPauseControls();
             Intent main = new Intent(this, DroidFish.class);
@@ -12229,6 +12312,7 @@ public final class TournamentActivity extends Activity {
             runner.stop();
             runner = null;
         }
+        stopTournamentForegroundProtection();
         super.onDestroy();
     }
 
