@@ -509,8 +509,28 @@ public final class TournamentRunner {
         int applied = 0;
         int delayMs = currentOpeningName.toLowerCase(java.util.Locale.US).contains("polyglot") ? 250 : 500;
         for (String san : sanLine.trim().split("\\s+")) {
-            Pair<Boolean, Move> result = game.processString(san);
-            if (result == null || !Boolean.TRUE.equals(result.first) || result.second == null) break;
+            int openingPly = applied + 1;
+            String fenBefore = TextIO.toFEN(game.currPos());
+            String context = "game=" + pairing.index + " round=" + pairing.round +
+                    " opening=" + currentOpeningName + " ply=" + openingPly +
+                    " san=" + san + " fenBefore=" + fenBefore;
+            // Durable context is intentionally limited to opening replay (not every
+            // engine search callback), so the next startup can identify the exact
+            // SAN/FEN being applied without adding work to engine NPS.
+            TournamentDiagnostics.setFailureContext("opening_ply_apply", context);
+            Pair<Boolean, Move> result;
+            try {
+                result = game.processString(san);
+            } catch (RuntimeException error) {
+                TournamentDiagnostics.recordError("OPENING", "opening_san_apply_failed " + context, error);
+                throw error;
+            }
+            if (result == null || !Boolean.TRUE.equals(result.first) || result.second == null) {
+                TournamentDiagnostics.record("OPENING", "opening_san_rejected",
+                        context + " parserReturned=" + (result == null ? "null" : String.valueOf(result.first)));
+                TournamentDiagnostics.setFailureContext("opening_line_rejected", context);
+                break;
+            }
             applied++;
             addCurrentMoveComment("Book.");
             recoveryMoves.add(san);
@@ -518,12 +538,21 @@ public final class TournamentRunner {
             recoveryMoveClockMs.add(lastMoveRemainingTimeMs());
             long whiteMs = clock == null || !usesClock() ? 0L : clock.remainingMs(true);
             long blackMs = clock == null || !usesClock() ? 0L : clock.remainingMs(false);
-            listener.onPositionChanged(new Position(game.currPos()), game.currPos().whiteMove, whiteMs, blackMs,
-                    whiteEngine.displayName, blackEngine.displayName, currentPgnMoves(), game.getLastMove());
+            TournamentDiagnostics.setFailureContext("opening_position_callback", context +
+                    " fenAfter=" + TextIO.toFEN(game.currPos()) + " callback=dispatching");
+            try {
+                listener.onPositionChanged(new Position(game.currPos()), game.currPos().whiteMove, whiteMs, blackMs,
+                        whiteEngine.displayName, blackEngine.displayName, currentPgnMoves(), game.getLastMove());
+            } catch (RuntimeException error) {
+                TournamentDiagnostics.recordError("OPENING", "opening_position_callback_failed " + context, error);
+                throw error;
+            }
             try { Thread.sleep(delayMs); }
             catch (InterruptedException e) { Thread.currentThread().interrupt(); break; }
             if (game.getGameState() != Game.GameState.ALIVE) break;
         }
+        TournamentDiagnostics.setFailureContext("opening_playback_finished",
+                "game=" + pairing.index + " appliedPlies=" + applied + " fen=" + TextIO.toFEN(game.currPos()));
         return applied;
     }
 
@@ -741,6 +770,8 @@ public final class TournamentRunner {
         TournamentDiagnostics.record("OPENING", recovered ? "opening_restored_from_checkpoint" : "opening_applied",
                 "game=" + pairing.index + " plies=" + appliedPlies +
                 " elapsedMs=" + ((System.nanoTime() - openingPlaybackStartedNs) / 1_000_000L));
+        TournamentDiagnostics.setFailureContext("opening_complete",
+                "game=" + pairing.index + " plies=" + appliedPlies + " fen=" + TextIO.toFEN(game.currPos()));
         if (!customFenActive && !generatedVariantActive && appliedPlies == 0 && pairing.openingSanLine != null && !pairing.openingSanLine.trim().isEmpty()) {
             listener.onError("The saved opening assignment for Game " + (pairing.index + 1) +
                     " contains no legal moves from the starting position.", null);
@@ -778,6 +809,8 @@ public final class TournamentRunner {
         whiteAnalysisListener.prepareEngineStart(whiteDiagnosticContext, whiteAlreadyLoaded);
         blackAnalysisListener.prepareEngineStart(blackDiagnosticContext, blackAlreadyLoaded);
         TournamentDiagnostics.setPhase("engine_process_start", whiteDiagnosticContext + " | " + blackDiagnosticContext);
+        TournamentDiagnostics.setFailureContext("engine_process_start",
+                whiteDiagnosticContext + " | " + blackDiagnosticContext + " fen=" + TextIO.toFEN(game.currPos()));
         whitePlayer.queueStartEngine(activeWhiteId, whiteEngine.executableId, whiteDiagnosticContext);
         blackPlayer.queueStartEngine(activeBlackId, blackEngine.executableId, blackDiagnosticContext);
         if (!whiteAlreadyLoaded) startEngineReadyWatchdog(true, whiteDiagnosticContext);

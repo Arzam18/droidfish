@@ -1,6 +1,7 @@
 package org.petero.droidfish.tournament;
 
 import android.Manifest;
+import android.app.ActivityManager;
 import android.content.Context;
 import android.content.pm.PackageManager;
 import android.os.Build;
@@ -8,12 +9,18 @@ import android.os.Environment;
 import android.os.Process;
 
 import java.io.BufferedReader;
+import java.io.BufferedWriter;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStreamReader;
+import java.io.InputStream;
+import java.io.OutputStreamWriter;
 import java.nio.charset.Charset;
 import java.util.Map;
+import java.util.List;
+import java.util.IdentityHashMap;
+import java.lang.reflect.Method;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -30,6 +37,8 @@ public final class TournamentDiagnostics {
     private static final long SYNC_INTERVAL_NS = 1_000_000_000L;
     private static final int QUEUE_CAPACITY = 2048;
     private static final Object START_LOCK = new Object();
+    private static final Object INIT_LOCK = new Object();
+    private static final Object FAILURE_WRITE_LOCK = new Object();
     private static final ArrayBlockingQueue<Record> QUEUE = new ArrayBlockingQueue<>(QUEUE_CAPACITY);
     private static volatile Context appContext;
     private static volatile String currentPhase = "idle";
@@ -38,6 +47,10 @@ public final class TournamentDiagnostics {
     private static volatile long droppedRecords;
     private static volatile File resolvedDiagnosticsDirectory;
     private static volatile boolean usingSharedStorage;
+    private static volatile boolean initialized;
+    private static volatile String lastFailureContext = "";
+    private static volatile Thread.UncaughtExceptionHandler previousUncaughtExceptionHandler;
+    private static volatile boolean uncaughtExceptionHandlerInstalled;
 
     private TournamentDiagnostics() { }
 
@@ -56,6 +69,11 @@ public final class TournamentDiagnostics {
         if (context == null) return;
         appContext = context.getApplicationContext();
         ensureWriter();
+        installUncaughtExceptionHandler();
+        synchronized (INIT_LOCK) {
+            if (initialized) return;
+            initialized = true;
+        }
         File activeDir = diagnosticsDir(true);
         String previous = readSmallFile(new File(activeDir, "session.state"));
         if (previous == null) {
@@ -63,17 +81,169 @@ public final class TournamentDiagnostics {
             previous = readSmallFile(legacyState);
         }
         if (previous != null && previous.startsWith("RUNNING|")) {
+            String lastOperation = readSmallFile(new File(activeDir, "last_operation.state"));
+            appendFailureReport("UNCLEAN_TOURNAMENT_PROCESS_EXIT", null, null,
+                    "Previous session state: " + previous + "\nLast durable operation context: " +
+                            (lastOperation == null ? "not available" : lastOperation) +
+                            "\nThe prior process ended while the tournament was marked RUNNING. This identifies an interruption, not its cause.");
             enqueue(new Record("RECOVERY", "unclean_previous_process",
-                    "Previous process ended while tournament was marked RUNNING; this indicates interruption, not a proven cause. Previous state=" + previous,
+                    "Previous process ended while tournament was marked RUNNING; process exit details are captured separately when Android exposes them. Previous state=" + previous,
                     null, true, null), true);
         } else if (previous != null && previous.startsWith("PAUSED|")) {
             enqueue(new Record("RECOVERY", "previous_session_was_paused", previous, null, true, null), true);
         }
+        captureHistoricalProcessExitInfo(appContext);
+        setFailureContext("application_start", "pid=" + Process.myPid() + " sdk=" + Build.VERSION.SDK_INT);
         enqueue(new Record("APP", "diagnostics_initialized",
                 "sdk=" + Build.VERSION.SDK_INT + " device=" + Build.MANUFACTURER + "/" + Build.MODEL +
                         " pid=" + Process.myPid() + " logPath=" + new File(activeDir, "error_log.txt").getAbsolutePath() +
+                        " failureReport=" + new File(activeDir, "failure_report.txt").getAbsolutePath() +
                         " sharedStorage=" + usingSharedStorage,
                 "IDLE|" + System.currentTimeMillis() + "|startup", true, null), true);
+    }
+
+    /** Install once for all Java threads, including the opening, save and engine workers. */
+    private static void installUncaughtExceptionHandler() {
+        synchronized (INIT_LOCK) {
+            if (uncaughtExceptionHandlerInstalled) return;
+            final Thread.UncaughtExceptionHandler previous = Thread.getDefaultUncaughtExceptionHandler();
+            previousUncaughtExceptionHandler = previous;
+            Thread.setDefaultUncaughtExceptionHandler((thread, error) -> {
+                try {
+                    appendFailureReport("JAVA_UNCAUGHT_EXCEPTION", thread, error,
+                            "An uncaught Java throwable reached the process default handler.");
+                    android.util.Log.e(TAG, "Uncaught tournament/application failure on " +
+                            (thread == null ? "unknown-thread" : thread.getName()), error);
+                } catch (Throwable loggingFailure) {
+                    try { android.util.Log.e(TAG, "Could not persist uncaught exception report", loggingFailure); }
+                    catch (Throwable ignored) { }
+                }
+                if (previous != null) previous.uncaughtException(thread, error);
+                else {
+                    android.os.Process.killProcess(android.os.Process.myPid());
+                    System.exit(10);
+                }
+            });
+            uncaughtExceptionHandlerInstalled = true;
+        }
+    }
+
+    /**
+     * Android 11+ keeps the actual reason a process exited (Java crash, native crash,
+     * ANR, low memory, user force-stop, and so on). Reflection keeps this source
+     * compatible with the project's API-28 compile SDK while using the API on newer
+     * devices. Native/ANR trace text is copied when Android makes it available.
+     */
+    private static void captureHistoricalProcessExitInfo(Context context) {
+        if (context == null || Build.VERSION.SDK_INT < 30) return;
+        try {
+            ActivityManager manager = (ActivityManager)context.getSystemService(Context.ACTIVITY_SERVICE);
+            if (manager == null) return;
+            Method query = ActivityManager.class.getMethod("getHistoricalProcessExitReasons",
+                    String.class, int.class, int.class);
+            Object value = query.invoke(manager, context.getPackageName(), 0, 8);
+            if (!(value instanceof List)) return;
+            File dir = diagnosticsDir();
+            File cursorFile = new File(dir, "last_exit_info_timestamp");
+            long lastCaptured = parseLong(readSmallFile(cursorFile), 0L);
+            long newestCaptured = lastCaptured;
+            for (Object info : (List<?>)value) {
+                if (info == null) continue;
+                long timestamp = invokeLong(info, "getTimestamp", 0L);
+                if (timestamp <= lastCaptured) continue;
+                int pid = (int)invokeLong(info, "getPid", -1L);
+                if (pid == Process.myPid()) continue;
+                int reason = (int)invokeLong(info, "getReason", -1L);
+                int status = (int)invokeLong(info, "getStatus", 0L);
+                long pssKb = invokeLong(info, "getPss", -1L);
+                long rssKb = invokeLong(info, "getRss", -1L);
+                String processName = invokeString(info, "getProcessName");
+                String description = invokeString(info, "getDescription");
+                StringBuilder detail = new StringBuilder();
+                detail.append("timestampMs=").append(timestamp)
+                        .append(" pid=").append(pid)
+                        .append(" process=").append(processName)
+                        .append(" reasonCode=").append(reason)
+                        .append(" reason=").append(exitReasonName(reason))
+                        .append(" status=").append(status)
+                        .append(" importance=").append(invokeLong(info, "getImportance", -1L))
+                        .append(" pssKb=").append(pssKb)
+                        .append(" rssKb=").append(rssKb)
+                        .append(" description=").append(description);
+                String trace = readExitTrace(info);
+                if (!trace.isEmpty()) detail.append("\nANDROID EXIT TRACE:\n").append(trace);
+                appendFailureReport("ANDROID_PROCESS_EXIT_INFO", null, null, detail.toString());
+                enqueue(new Record("PROCESS_EXIT", "android_historical_exit_info",
+                        "timestampMs=" + timestamp + " pid=" + pid + " reason=" + exitReasonName(reason) +
+                                " reasonCode=" + reason + " status=" + status + " description=" + description,
+                        null, true, null), true);
+                newestCaptured = Math.max(newestCaptured, timestamp);
+            }
+            if (newestCaptured > lastCaptured) writeSmallFile(cursorFile, Long.toString(newestCaptured));
+        } catch (Throwable error) {
+            appendFailureReport("PROCESS_EXIT_INFO_CAPTURE_FAILED", Thread.currentThread(), error,
+                    "Android historical process-exit information could not be queried.");
+        }
+    }
+
+    private static long parseLong(String value, long fallback) {
+        try { return Long.parseLong(value == null ? "" : value.trim()); }
+        catch (RuntimeException ignored) { return fallback; }
+    }
+
+    private static long invokeLong(Object target, String methodName, long fallback) {
+        try {
+            Object value = target.getClass().getMethod(methodName).invoke(target);
+            return value instanceof Number ? ((Number)value).longValue() : fallback;
+        } catch (Throwable ignored) { return fallback; }
+    }
+
+    private static String invokeString(Object target, String methodName) {
+        try {
+            Object value = target.getClass().getMethod(methodName).invoke(target);
+            return value == null ? "" : String.valueOf(value);
+        } catch (Throwable ignored) { return ""; }
+    }
+
+    private static String exitReasonName(int reason) {
+        switch (reason) {
+            case 1: return "EXIT_SELF";
+            case 2: return "SIGNALED";
+            case 3: return "LOW_MEMORY";
+            case 4: return "JAVA_CRASH";
+            case 5: return "NATIVE_CRASH";
+            case 6: return "ANR";
+            case 7: return "INITIALIZATION_FAILURE";
+            case 8: return "PERMISSION_CHANGE";
+            case 9: return "EXCESSIVE_RESOURCE_USAGE";
+            case 10: return "USER_REQUESTED";
+            case 11: return "USER_STOPPED";
+            case 12: return "DEPENDENCY_DIED";
+            case 13: return "OTHER";
+            case 14: return "FREEZER";
+            default: return "UNKNOWN";
+        }
+    }
+
+    private static String readExitTrace(Object info) {
+        InputStream input = null;
+        try {
+            Object value = info.getClass().getMethod("getTraceInputStream").invoke(info);
+            if (!(value instanceof InputStream)) return "";
+            input = (InputStream)value;
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+            byte[] buffer = new byte[4096];
+            int n;
+            while ((n = input.read(buffer)) > 0 && out.size() < 256 * 1024) {
+                int allowed = Math.min(n, 256 * 1024 - out.size());
+                out.write(buffer, 0, allowed);
+            }
+            return new String(out.toByteArray(), Charset.forName("UTF-8"));
+        } catch (Throwable ignored) {
+            return "";
+        } finally {
+            if (input != null) try { input.close(); } catch (Exception ignored) { }
+        }
     }
 
     private static void ensureWriter() {
@@ -107,12 +277,114 @@ public final class TournamentDiagnostics {
     }
 
     public static void recordError(String category, String event, Throwable error) {
-        StringBuilder detail = new StringBuilder();
-        if (error != null) {
-            detail.append(error.getClass().getName()).append(": ").append(error.getMessage());
-            for (StackTraceElement element : error.getStackTrace()) detail.append("\n    at ").append(element);
+        String summary = error == null ? "No Throwable supplied" :
+                error.getClass().getName() + ": " + String.valueOf(error.getMessage());
+        appendFailureReport("HANDLED_EXCEPTION", Thread.currentThread(), error,
+                "category=" + category + " event=" + event + "\nsummary=" + summary);
+        enqueue(new Record(category, event, summary, null, true, null), true);
+    }
+
+    /** Persist the exact operation being attempted so a forced process exit still has context. */
+    public static void setFailureContext(String operation, String detail) {
+        String context = "timestampMs=" + System.currentTimeMillis() +
+                " pid=" + Process.myPid() +
+                " thread=" + Thread.currentThread().getName() +
+                " phase=" + currentPhase +
+                " tournamentState=" + tournamentState +
+                " operation=" + (operation == null ? "unknown" : operation) +
+                " detail=" + (detail == null ? "" : detail.replace('\n', ' ').replace('\r', ' '));
+        lastFailureContext = context;
+        File dir = diagnosticsDir();
+        if (dir != null) writeSmallFile(new File(dir, "last_operation.state"), context);
+    }
+
+    /** Append a human-readable failure block synchronously, independently of the event writer queue. */
+    private static void appendFailureReport(String type, Thread thread, Throwable error, String detail) {
+        synchronized (FAILURE_WRITE_LOCK) {
+            File dir = diagnosticsDir();
+            if (dir == null) return;
+            if (!dir.exists() && !dir.mkdirs() && !dir.isDirectory()) return;
+            File report = new File(dir, "failure_report.txt");
+            try (FileOutputStream out = new FileOutputStream(report, true);
+                 BufferedWriter writer = new BufferedWriter(new OutputStreamWriter(out, "UTF-8"))) {
+                writer.write("\n============================================================\n");
+                writer.write("FAILURE REPORT type=" + type + "\n");
+                writer.write("timestampMs=" + System.currentTimeMillis() + " pid=" + Process.myPid() +
+                        " phase=" + currentPhase + " tournamentState=" + tournamentState + "\n");
+                if (thread != null)
+                    writer.write("thread=" + thread.getName() + " id=" + thread.getId() +
+                            " state=" + thread.getState() + "\n");
+                if (detail != null && !detail.isEmpty()) writer.write("detail=" + detail + "\n");
+                String operation = lastFailureContext;
+                if (operation == null || operation.isEmpty())
+                    operation = readSmallFile(new File(dir, "last_operation.state"));
+                if (operation != null && !operation.isEmpty()) writer.write("lastOperation=" + operation + "\n");
+                if (error != null) {
+                    writer.write("\nTHROWABLE STACK TRACE\n");
+                    writeThrowableChain(writer, error);
+                }
+                if (type != null && (type.contains("EXCEPTION") || type.contains("FAILED")) &&
+                        !(error instanceof OutOfMemoryError) && !(error instanceof StackOverflowError))
+                    writeThreadSnapshot(writer, thread);
+                writer.write("END FAILURE REPORT\n");
+                writer.flush();
+                out.getFD().sync();
+            } catch (Throwable writeError) {
+                try { android.util.Log.e(TAG, "Unable to write failure report", writeError); }
+                catch (Throwable ignored) { }
+            }
         }
-        enqueue(new Record(category, event, detail.toString(), null, true, null), true);
+    }
+
+    private static void writeThreadSnapshot(BufferedWriter writer, Thread failingThread) throws java.io.IOException {
+        writer.write("\nOTHER THREAD SNAPSHOTS\n");
+        try {
+            int count = 0;
+            for (Map.Entry<Thread, StackTraceElement[]> entry : Thread.getAllStackTraces().entrySet()) {
+                Thread thread = entry.getKey();
+                if (thread == null || thread == failingThread) continue;
+                if (count++ >= 24) { writer.write("  ... thread list truncated ...\n"); break; }
+                writer.write("THREAD " + thread.getName() + " id=" + thread.getId() +
+                        " state=" + thread.getState() + "\n");
+                StackTraceElement[] stack = entry.getValue();
+                int limit = Math.min(stack == null ? 0 : stack.length, 20);
+                for (int i = 0; i < limit; i++) writer.write("    at " + stack[i] + "\n");
+            }
+        } catch (Throwable snapshotError) {
+            writer.write("Thread snapshot unavailable: " + snapshotError.getClass().getName() +
+                    ": " + String.valueOf(snapshotError.getMessage()) + "\n");
+        }
+    }
+
+    private static void writeThrowableChain(BufferedWriter writer, Throwable error) throws java.io.IOException {
+        IdentityHashMap<Throwable, Boolean> seen = new IdentityHashMap<>();
+        Throwable current = error;
+        int depth = 0;
+        while (current != null && depth < 8 && !seen.containsKey(current)) {
+            seen.put(current, Boolean.TRUE);
+            writer.write("\nCAUSE[" + depth + "]: " + current.getClass().getName() +
+                    ": " + String.valueOf(current.getMessage()) + "\n");
+            StackTraceElement[] stack = current.getStackTrace();
+            int limit = Math.min(stack == null ? 0 : stack.length, 160);
+            for (int i = 0; i < limit; i++) writer.write("    at " + stack[i] + "\n");
+            if (stack != null && stack.length > limit) writer.write("    ... stack truncated ...\n");
+            Throwable[] suppressed = current.getSuppressed();
+            if (suppressed != null) {
+                for (Throwable item : suppressed) {
+                    if (item == null || seen.containsKey(item)) continue;
+                    seen.put(item, Boolean.TRUE);
+                    writer.write("  SUPPRESSED: " + item.getClass().getName() +
+                            ": " + String.valueOf(item.getMessage()) + "\n");
+                    StackTraceElement[] suppressedStack = item.getStackTrace();
+                    int suppressedLimit = Math.min(suppressedStack == null ? 0 : suppressedStack.length, 80);
+                    for (int i = 0; i < suppressedLimit; i++)
+                        writer.write("      at " + suppressedStack[i] + "\n");
+                }
+            }
+            current = current.getCause();
+            depth++;
+        }
+        if (current != null) writer.write("... throwable cause chain truncated ...\n");
     }
 
     /** Called by the independent watchdog when the main/UI thread stops pumping events. */
@@ -134,6 +406,9 @@ public final class TournamentDiagnostics {
             int limit = Math.min(stack == null ? 0 : stack.length, 24);
             for (int i = 0; i < limit; i++) report.append("  at ").append(stack[i]).append('\n');
         }
+        // Persist the complete watchdog snapshot synchronously, rather than relying
+        // only on the event queue which could be lost if the process exits immediately.
+        appendFailureReport("UI_STALL_WATCHDOG", mainThread, null, report.toString());
         enqueue(new Record("WATCHDOG", "ui_stall_snapshot", report.toString(), null, true, null), true);
     }
 
@@ -150,6 +425,10 @@ public final class TournamentDiagnostics {
 
         StringBuilder out = new StringBuilder();
         File privateDir = new File(app.getFilesDir(), "tournament-diagnostics");
+        // Fatal Java stacks, Android process-exit reasons and native/ANR traces are
+        // kept separately from the compact event timeline and shown first.
+        appendFileToString(new File(privateDir, "failure_report.txt"), out);
+        if (!activeDir.equals(privateDir)) appendFileToString(new File(activeDir, "failure_report.txt"), out);
         // Keep both older private formats visible after changing storage locations.
         appendFileToString(new File(privateDir, "diagnostics.previous.log"), out);
         appendFileToString(new File(privateDir, "diagnostics.log"), out);
