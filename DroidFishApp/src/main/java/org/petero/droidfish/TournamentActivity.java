@@ -15,6 +15,10 @@ import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.drawable.BitmapDrawable;
 import java.io.InputStream;
+import java.io.BufferedReader;
+import java.io.BufferedWriter;
+import java.io.InputStreamReader;
+import java.io.OutputStreamWriter;
 import java.io.ByteArrayOutputStream;
 import android.app.AlertDialog;
 import android.app.Dialog;
@@ -11945,8 +11949,10 @@ public final class TournamentActivity extends Activity {
     private void exportTournamentPgn() {
         try {
             TournamentManager tournament = TournamentManager.restore(this);
-            String pgn = tournament.exportPgn();
-            if (pgn.isEmpty()) { Toast.makeText(this, "No completed PGN games to export", Toast.LENGTH_LONG).show(); return; }
+            if (completedPgnGameCount(tournament) == 0) {
+                Toast.makeText(this, "No completed PGN games to export", Toast.LENGTH_LONG).show();
+                return;
+            }
             File file = saveTournamentPgnAutomatically(tournament);
             Toast.makeText(this, "PGN saved to " + file.getAbsolutePath(), Toast.LENGTH_LONG).show();
         } catch (Exception e) {
@@ -12110,9 +12116,9 @@ public final class TournamentActivity extends Activity {
     }
 
     /**
-     * Rewrite the cumulative PGN from the authoritative completed-game records.
-     * The snapshot is captured once so the exported game count and bytes describe
-     * the same manager state.
+     * Stream the authoritative completed-game PGN records to disk. The manager
+     * snapshots immutable per-game PGN references before writing, avoiding a
+     * multi-megabyte cumulative String allocation during game transitions.
      */
     private File saveTournamentPgnAutomatically(TournamentManager tournament) throws IOException {
         synchronized (TOURNAMENT_PGN_EXPORT_LOCK) {
@@ -12123,22 +12129,17 @@ public final class TournamentActivity extends Activity {
     private File saveTournamentPgnAutomaticallyLocked(TournamentManager tournament) throws IOException {
         if (tournament == null) throw new IOException("No tournament is available for PGN export");
         long exportStartedNs = System.nanoTime();
-        TournamentDiagnostics.record("PGN_EXPORT", "export_snapshot_started",
-                "tournament=" + tournament.title() + " thread=" + Thread.currentThread().getName());
-        String incomingPgn = tournament.exportPgn();
-        if (incomingPgn == null || incomingPgn.trim().isEmpty()) {
+        int knownCompletedGames = completedPgnGameCount(tournament);
+        TournamentDiagnostics.record("PGN_EXPORT", "export_stream_started",
+                "tournament=" + tournament.title() + " expectedCompletedGames=" + knownCompletedGames +
+                        " thread=" + Thread.currentThread().getName() + " " + pgnHeapSummary());
+        if (knownCompletedGames == 0) {
             TournamentDiagnostics.record("PGN_EXPORT", "export_skipped_no_completed_games",
                     "tournament=" + tournament.title());
             return null;
         }
-        int includedGames = countPgnRecords(incomingPgn);
-        TournamentDiagnostics.setFailureContext("pgn_export_snapshot",
-                "tournament=" + tournament.title() + " completedRecords=" + includedGames +
-                        " chars=" + incomingPgn.length());
-        TournamentDiagnostics.record("PGN_EXPORT", "export_snapshot_built",
-                "tournament=" + tournament.title() + " completedRecords=" + includedGames +
-                        " chars=" + incomingPgn.length() + " elapsedMs=" +
-                        ((System.nanoTime() - exportStartedNs) / 1_000_000L));
+        TournamentDiagnostics.setFailureContext("pgn_export_streaming",
+                "tournament=" + tournament.title() + " expectedCompletedGames=" + knownCompletedGames);
         String safeName = tournament.pgnFileBaseName().trim().replaceAll("[^A-Za-z0-9._ -]", "_")
                 .replaceAll("\\s+", " ").replaceAll("[ .]+$", "");
         if (safeName.isEmpty()) safeName = "Tournament";
@@ -12174,36 +12175,39 @@ public final class TournamentActivity extends Activity {
                 safeName = chosenBase;
                 publicFile = new File(pgnDir, safeName + ".pgn");
             } else if (publicFile.exists()) {
-                // Preserve an unrelated PGN with the same filename; other formats retain
-                // their historical single-Event filename matching behavior.
-                String existing = readPgnText(publicFile);
-                String eventTag = "[Event \"" + tournament.title().replace("\\", "\\\\").replace("\"", "\\\"") + "\"]";
-                if (!existing.contains(eventTag)) {
+                // This filename belongs to this tournament when its Event tag matches.
+                // Check the tag as a stream: reading a multi-megabyte PGN into memory
+                // during a game transition can exhaust the Android app heap.
+                String eventTag = "[Event \"" + tournament.title().replace("\\", "\\\\")
+                        .replace("\"", "\\\"") + "\"]";
+                if (!pgnFileContainsLine(publicFile, eventTag)) {
                     int suffix = 2;
                     File candidate;
-                    do { candidate = new File(pgnDir, safeName + " (" + suffix++ + ").pgn"); }
-                    while (candidate.exists() && !readPgnText(candidate).contains(eventTag));
+                    do {
+                        candidate = new File(pgnDir, safeName + " (" + suffix++ + ").pgn");
+                    } while (candidate.exists() && !pgnFileContainsLine(candidate, eventTag));
                     publicFile = candidate;
                 }
             }
-            TournamentDiagnostics.setFailureContext("pgn_export_public_write",
-                    "path=" + publicFile.getAbsolutePath() + " games=" + includedGames);
-            TournamentDiagnostics.record("PGN_EXPORT", "shared_destination_write_started",
+            TournamentDiagnostics.setFailureContext("pgn_export_public_stream_write",
+                    "path=" + publicFile.getAbsolutePath() + " expectedGames=" + knownCompletedGames);
+            TournamentDiagnostics.record("PGN_EXPORT", "shared_destination_stream_write_started",
                     "path=" + publicFile.getAbsolutePath() + " exists=" + publicFile.exists() +
-                            " directoryWritable=" + (pgnDir.isDirectory() && pgnDir.canWrite()));
-            File saved = writeMergedPgnAtomically(publicFile, incomingPgn);
+                            " directoryWritable=" + (pgnDir.isDirectory() && pgnDir.canWrite()) + " " + pgnHeapSummary());
+            int exportedGames = writeAuthoritativePgnAtomically(publicFile, tournament);
             TournamentDiagnostics.record("PGN_EXPORT", "completed_games_exported",
-                    "tournament=" + tournament.title() + " games=" + includedGames +
-                            " destination=shared path=" + saved.getAbsolutePath() + " bytes=" + saved.length());
+                    "tournament=" + tournament.title() + " games=" + exportedGames +
+                            " destination=shared path=" + publicFile.getAbsolutePath() + " bytes=" + publicFile.length());
             TournamentDiagnostics.setFailureContext("pgn_export_committed",
-                    "tournament=" + tournament.title() + " games=" + includedGames +
-                            " path=" + saved.getAbsolutePath() + " bytes=" + saved.length());
-            return saved;
+                    "tournament=" + tournament.title() + " games=" + exportedGames +
+                            " path=" + publicFile.getAbsolutePath() + " bytes=" + publicFile.length());
+            TournamentDiagnostics.record("PGN_EXPORT", "export_stream_finished",
+                    "games=" + exportedGames + " elapsedMs=" +
+                            ((System.nanoTime() - exportStartedNs) / 1_000_000L) + " " + pgnHeapSummary());
+            return publicFile;
         } catch (IOException | SecurityException publicPathError) {
             TournamentDiagnostics.recordError("PGN_EXPORT",
                     "shared_pgn_folder_write_failed path=" + publicFile.getAbsolutePath(), publicPathError);
-            // Preserve the existing app-specific fallback, but record its exact
-            // destination so it is never mistaken for /DroidFish/pgn.
             File appDir = getExternalFilesDir("pgn");
             TournamentDiagnostics.record("PGN_EXPORT", "using_app_specific_fallback",
                     "sharedPath=" + publicFile.getAbsolutePath() + " sharedFailure=" +
@@ -12215,14 +12219,14 @@ public final class TournamentActivity extends Activity {
                 throw new IOException("Cannot create app PGN folder", publicPathError);
             File fallback = new File(appDir, safeName + ".pgn");
             try {
-                File saved = writeMergedPgnAtomically(fallback, incomingPgn);
+                int exportedGames = writeAuthoritativePgnAtomically(fallback, tournament);
                 TournamentDiagnostics.record("PGN_EXPORT", "completed_games_exported_to_private_fallback",
-                        "tournament=" + tournament.title() + " games=" + includedGames +
-                                " destination=app_specific path=" + saved.getAbsolutePath() + " bytes=" + saved.length());
+                        "tournament=" + tournament.title() + " games=" + exportedGames +
+                                " destination=app_specific path=" + fallback.getAbsolutePath() + " bytes=" + fallback.length());
                 TournamentDiagnostics.setFailureContext("pgn_export_committed_fallback",
-                        "tournament=" + tournament.title() + " games=" + includedGames +
-                                " path=" + saved.getAbsolutePath() + " bytes=" + saved.length());
-                return saved;
+                        "tournament=" + tournament.title() + " games=" + exportedGames +
+                                " path=" + fallback.getAbsolutePath() + " bytes=" + fallback.length());
+                return fallback;
             } catch (IOException fallbackError) {
                 IOException combinedError = new IOException(
                         "Fallback PGN path also failed after shared path error: " + publicPathError.getMessage(),
@@ -12232,6 +12236,15 @@ public final class TournamentActivity extends Activity {
                 throw combinedError;
             }
         }
+    }
+
+    private String pgnHeapSummary() {
+        Runtime runtime = Runtime.getRuntime();
+        long total = runtime.totalMemory();
+        long free = runtime.freeMemory();
+        long used = total - free;
+        return "heapUsedBytes=" + used + " heapCommittedBytes=" + total +
+                " heapMaxBytes=" + runtime.maxMemory();
     }
 
     /** Tell the user once per process if a valid PGN was saved outside the requested
@@ -12292,17 +12305,16 @@ public final class TournamentActivity extends Activity {
 
     private int completedPgnGameCount(TournamentManager tournament) {
         int count = 0;
-        for (TournamentManager.Pairing pairing : tournament.pairings())
-            if (pairing.isComplete() && pairing.pgn != null && !pairing.pgn.trim().isEmpty()) count++;
+        for (TournamentManager.Pairing pairing : tournament.pairings()) {
+            String pgn = pairing.pgn;
+            if (!pairing.isComplete() || pgn == null) continue;
+            boolean hasText = false;
+            for (int i = 0; i < pgn.length(); i++) {
+                if (pgn.charAt(i) > ' ') { hasText = true; break; }
+            }
+            if (hasText) count++;
+        }
         return count;
-    }
-
-    private int countPgnRecords(String pgn) {
-        if (pgn == null || pgn.trim().isEmpty()) return 0;
-        java.util.regex.Matcher matcher = java.util.regex.Pattern.compile("(?m)^\\[Event\\s").matcher(pgn);
-        int count = 0;
-        while (matcher.find()) count++;
-        return count == 0 ? 1 : count;
     }
 
     /** Recover a prior complete export if the process died between moving the old
@@ -12314,43 +12326,46 @@ public final class TournamentActivity extends Activity {
             throw new IOException("Could not restore previous PGN export from " + backup.getAbsolutePath());
     }
 
-    private File writeMergedPgnAtomically(File target, String incomingPgn) throws IOException {
+    /**
+     * Stream the tournament's authoritative completed-game records to a temporary
+     * file. Do not read the old 19+ MB PGN, construct a merged StringBuilder, or
+     * create a second full-size UTF-8 byte array: those copies caused OOM on device.
+     * The old export is moved to a backup only after the new file is fully written
+     * and fsynced.
+     */
+    private int writeAuthoritativePgnAtomically(File target, TournamentManager tournament) throws IOException {
         File parent = target.getParentFile();
         if (parent != null && !parent.exists() && !parent.mkdirs() && !parent.isDirectory())
             throw new IOException("Cannot create " + parent.getAbsolutePath());
         recoverPgnExportTarget(target);
-        String existing = target.exists() ? readPgnText(target) : "";
-        String mergedPgn = mergePgnGames(existing, incomingPgn);
-        byte[] bytes = mergedPgn.getBytes(Charset.forName("UTF-8"));
-        int expectedRecords = countPgnRecords(mergedPgn);
-        TournamentDiagnostics.record("PGN_EXPORT", "atomic_file_publish_started",
-                "path=" + target.getAbsolutePath() + " expectedRecords=" + expectedRecords +
-                        " bytes=" + bytes.length);
-        writeSyncedAtomically(target, bytes);
-        if (!target.isFile() || target.length() != bytes.length)
-            throw new IOException("Published PGN verification failed at " + target.getAbsolutePath() +
-                    " expectedBytes=" + bytes.length + " actualBytes=" + (target.isFile() ? target.length() : -1));
-        int actualRecords = countPgnRecords(readPgnText(target));
-        if (actualRecords != expectedRecords)
-            throw new IOException("Published PGN record count mismatch at " + target.getAbsolutePath() +
-                    " expected=" + expectedRecords + " actual=" + actualRecords);
-        TournamentDiagnostics.record("PGN_EXPORT", "atomic_file_publish_verified",
-                "path=" + target.getAbsolutePath() + " records=" + actualRecords + " bytes=" + target.length());
-        return target;
-    }
-
-    /** Write and fsync a same-directory temporary file before replacing the public
-     * PGN. Keep one hidden prior copy so an interrupted rename is recoverable. */
-    private void writeSyncedAtomically(File target, byte[] bytes) throws IOException {
-        File parent = target.getParentFile();
         if (parent == null) throw new IOException("PGN destination has no parent directory");
         File temporary = File.createTempFile("." + target.getName() + ".", ".tmp", parent);
         File backup = new File(parent, "." + target.getName() + ".bak");
         boolean originalMoved = false;
+        int expectedRecords;
         try {
-            writeSynced(temporary, bytes);
-            if (temporary.length() != bytes.length)
-                throw new IOException("Temporary PGN size verification failed");
+            TournamentDiagnostics.record("PGN_EXPORT", "stream_file_write_started",
+                    "temporary=" + temporary.getAbsolutePath() + " target=" + target.getAbsolutePath() +
+                            " " + pgnHeapSummary());
+            try (FileOutputStream fileOut = new FileOutputStream(temporary, false);
+                 BufferedWriter writer = new BufferedWriter(
+                         new OutputStreamWriter(fileOut, Charset.forName("UTF-8")), 64 * 1024)) {
+                expectedRecords = tournament.writeExportPgn(writer);
+                writer.flush();
+                fileOut.getFD().sync();
+            }
+            if (expectedRecords <= 0)
+                throw new IOException("No completed PGN records were available while streaming export");
+            if (!temporary.isFile() || temporary.length() <= 0L)
+                throw new IOException("Temporary PGN export is empty: " + temporary.getAbsolutePath());
+            int actualRecords = countPgnRecords(temporary);
+            if (actualRecords != expectedRecords)
+                throw new IOException("Temporary PGN record count mismatch expected=" + expectedRecords +
+                        " actual=" + actualRecords);
+            long newBytes = temporary.length();
+            TournamentDiagnostics.record("PGN_EXPORT", "stream_file_write_verified",
+                    "temporary=" + temporary.getAbsolutePath() + " records=" + actualRecords +
+                            " bytes=" + newBytes + " " + pgnHeapSummary());
             if (target.exists()) {
                 if (backup.exists() && !backup.delete())
                     throw new IOException("Could not rotate previous PGN backup " + backup.getAbsolutePath());
@@ -12359,88 +12374,59 @@ public final class TournamentActivity extends Activity {
                 originalMoved = true;
             }
             if (!temporary.renameTo(target)) {
-                if (originalMoved && backup.exists() && !target.exists()) backup.renameTo(target);
+                if (originalMoved && backup.exists() && !target.exists() && !backup.renameTo(target))
+                    TournamentDiagnostics.record("PGN_EXPORT", "previous_export_restore_failed",
+                            "backup=" + backup.getAbsolutePath() + " target=" + target.getAbsolutePath());
                 throw new IOException("Could not publish completed PGN export " + target.getAbsolutePath());
             }
-        } finally {
-            if (temporary.exists()) temporary.delete();
-        }
-    }
-
-    private String mergePgnGames(String existing, String incoming) {
-        java.util.LinkedHashMap<String, String> games = new java.util.LinkedHashMap<>();
-        collectPgnGames(games, existing);
-        collectPgnGames(games, incoming);
-        ArrayList<String> orderedGames = new ArrayList<>(games.values());
-        Collections.sort(orderedGames, (a, b) -> Long.compare(pgnRoundOrderKey(a), pgnRoundOrderKey(b)));
-        StringBuilder result = new StringBuilder();
-        for (String game : orderedGames) { if (result.length() > 0) result.append("\n\n"); result.append(game); }
-        return result.toString();
-    }
-
-    private long pgnRoundOrderKey(String game) {
-        String round = pgnTagValue(game, "Round");
-        java.util.regex.Matcher m = java.util.regex.Pattern.compile("^(\\d+)\\.(\\d+)$").matcher(round.trim());
-        if (!m.matches()) return Long.MAX_VALUE;
-        try { return Long.parseLong(m.group(1)) * 1000000L + Long.parseLong(m.group(2)); }
-        catch (NumberFormatException ignored) { return Long.MAX_VALUE; }
-    }
-
-    private void collectPgnGames(java.util.LinkedHashMap<String, String> games, String source) {
-        if (source == null || source.trim().isEmpty()) return;
-        String pgn = source.replace("\r\n", "\n").trim();
-        java.util.regex.Matcher matcher = java.util.regex.Pattern.compile("(?m)(?=^\\[Event\\s)").matcher(pgn);
-        java.util.ArrayList<Integer> starts = new java.util.ArrayList<>();
-        while (matcher.find()) starts.add(matcher.start());
-        if (starts.isEmpty()) { games.putIfAbsent(pgn.replaceAll("\\s+", " "), pgn); return; }
-        for (int i = 0; i < starts.size(); i++) {
-            String game = pgn.substring(starts.get(i), i + 1 < starts.size() ? starts.get(i + 1) : pgn.length()).trim();
-            if (!game.isEmpty()) games.put(pgnGameIdentity(game), game);
-        }
-    }
-
-    /** Event/Date/Round are stable across display-name corrections, so PGN merges replace rather than duplicate a game. */
-    private String pgnGameIdentity(String game) {
-        String event = pgnTagValue(game, "Event");
-        String date = pgnTagValue(game, "Date");
-        String round = pgnTagValue(game, "Round");
-        if (event.isEmpty() && date.isEmpty() && round.isEmpty())
-            return game.replaceAll("\\s+", " ");
-        return event + "\u001f" + date + "\u001f" + round;
-    }
-
-    private String pgnTagValue(String pgn, String tag) {
-        java.util.regex.Matcher matcher = java.util.regex.Pattern.compile("(?m)^\\[" + tag + " \"((?:\\\\.|[^\"])*)\"\\]$").matcher(pgn);
-        return matcher.find() ? matcher.group(1) : "";
-    }
-
-    private String readSmallText(File file) {
-        try {
-            byte[] data = new byte[(int)Math.min(file.length(), 2 * 1024 * 1024)];
-            try (java.io.FileInputStream in = new java.io.FileInputStream(file)) {
-                int offset = 0; while (offset < data.length) { int n = in.read(data, offset, data.length - offset); if (n < 0) break; offset += n; }
-                return new String(data, 0, offset, Charset.forName("UTF-8"));
+            int publishedRecords = countPgnRecords(target);
+            if (!target.isFile() || target.length() != newBytes || publishedRecords != expectedRecords) {
+                long actualBytes = target.isFile() ? target.length() : -1L;
+                if (target.exists() && !target.delete())
+                    TournamentDiagnostics.record("PGN_EXPORT", "invalid_published_file_cleanup_failed",
+                            "path=" + target.getAbsolutePath());
+                if (originalMoved && backup.exists() && !target.exists() && !backup.renameTo(target))
+                    TournamentDiagnostics.record("PGN_EXPORT", "previous_export_restore_failed",
+                            "backup=" + backup.getAbsolutePath() + " target=" + target.getAbsolutePath());
+                throw new IOException("Published PGN verification failed path=" + target.getAbsolutePath() +
+                        " expectedBytes=" + newBytes + " actualBytes=" + actualBytes +
+                        " expectedRecords=" + expectedRecords + " actualRecords=" + publishedRecords);
             }
-        } catch (IOException ignored) { return ""; }
-    }
-
-    /** Cup PGNs can be larger than the lightweight preview limit used by other text files. */
-    private String readPgnText(File file) throws IOException {
-        if (file == null || !file.isFile()) return "";
-        try (java.io.FileInputStream in = new java.io.FileInputStream(file);
-             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
-            byte[] buffer = new byte[32768]; int count;
-            while ((count = in.read(buffer)) != -1) out.write(buffer, 0, count);
-            return new String(out.toByteArray(), Charset.forName("UTF-8"));
+            TournamentDiagnostics.record("PGN_EXPORT", "atomic_file_publish_verified",
+                    "path=" + target.getAbsolutePath() + " records=" + publishedRecords +
+                            " bytes=" + target.length());
+            return publishedRecords;
+        } finally {
+            if (temporary.exists() && !temporary.delete())
+                TournamentDiagnostics.record("PGN_EXPORT", "temporary_file_cleanup_failed",
+                        "path=" + temporary.getAbsolutePath());
         }
     }
 
-    private void writeSynced(File file, byte[] bytes) throws IOException {
-        try (FileOutputStream out = new FileOutputStream(file, false)) {
-            out.write(bytes);
-            out.flush();
-            out.getFD().sync();
+    /** Count Event headers without materializing a multi-megabyte PGN String. */
+    private int countPgnRecords(File file) throws IOException {
+        if (file == null || !file.isFile() || file.length() == 0L) return 0;
+        int count = 0;
+        try (BufferedReader reader = new BufferedReader(
+                new InputStreamReader(new FileInputStream(file), Charset.forName("UTF-8")), 32 * 1024)) {
+            String line;
+            while ((line = reader.readLine()) != null)
+                if (line.startsWith("[Event ")) count++;
         }
+        return count == 0 ? 1 : count;
+    }
+
+    /** Stream-search the Event tag when deciding whether an existing filename belongs
+     * to this tournament; never load the whole cumulative PGN into the heap. */
+    private boolean pgnFileContainsLine(File file, String expectedLine) throws IOException {
+        if (file == null || !file.isFile()) return false;
+        try (BufferedReader reader = new BufferedReader(
+                new InputStreamReader(new FileInputStream(file), Charset.forName("UTF-8")), 32 * 1024)) {
+            String line;
+            while ((line = reader.readLine()) != null)
+                if (expectedLine.equals(line)) return true;
+        }
+        return false;
     }
 
     private void stopTournament() {
