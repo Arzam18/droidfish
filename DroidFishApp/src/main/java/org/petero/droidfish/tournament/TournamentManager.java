@@ -12,6 +12,7 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.IOException;
+import java.io.Writer;
 import java.util.Locale;
 import java.util.zip.GZIPInputStream;
 import java.nio.charset.Charset;
@@ -2171,6 +2172,38 @@ public final class TournamentManager {
                 "(?m)^\\[" + java.util.regex.Pattern.quote(name) + "\\s+\"((?:\\\\.|[^\"])*?)\"\\]").matcher(pgn);
         return m.find() ? m.group(1).replace("\\\\\"", "\"").replace("\\\\\\\\", "\\\\") : "";
     }
+    /**
+     * Stream completed game PGNs in schedule order without building one enormous
+     * cumulative String. The immutable per-game PGN strings are snapshotted under
+     * the manager lock; disk I/O then happens after releasing that lock.
+     *
+     * @return number of complete PGN records written
+     */
+    public int writeExportPgn(Writer writer) throws IOException {
+        if (writer == null) throw new IllegalArgumentException("writer must not be null");
+        final ArrayList<String> completedGames = new ArrayList<>();
+        synchronized (this) {
+            for (Pairing p : pairings) {
+                if (p.isComplete() && p.pgn != null && !p.pgn.isEmpty())
+                    completedGames.add(p.pgn);
+            }
+        }
+        boolean first = true;
+        int records = 0;
+        for (String pgn : completedGames) {
+            int start = 0;
+            int end = pgn.length();
+            while (start < end && pgn.charAt(start) <= ' ') start++;
+            while (end > start && pgn.charAt(end - 1) <= ' ') end--;
+            if (start >= end) continue;
+            if (!first) writer.write("\n\n");
+            writer.write(pgn, start, end - start);
+            first = false;
+            records++;
+        }
+        return records;
+    }
+
     /** All completed game PGNs in schedule order, separated for concatenated-PGN readers. */
     public String exportPgn() {
         final ArrayList<String> completedGames = new ArrayList<>();
