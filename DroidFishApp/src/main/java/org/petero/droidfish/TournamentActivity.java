@@ -400,11 +400,20 @@ public final class TournamentActivity extends Activity {
         return thread;
     });
     private static final Object TOURNAMENT_PGN_EXPORT_LOCK = new Object();
+    private static volatile String lastPgnFallbackNoticePathShown;
     private static final ExecutorService TOURNAMENT_EXPORT_EXECUTOR = Executors.newSingleThreadExecutor(r -> {
         Thread thread = new Thread(() -> {
             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
             r.run();
         }, "DroidFish-Tournament-Export");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private static final ExecutorService TOURNAMENT_PGN_EXPORT_EXECUTOR = Executors.newSingleThreadExecutor(r -> {
+        Thread thread = new Thread(() -> {
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+            r.run();
+        }, "DroidFish-Tournament-PGN-Export");
         thread.setDaemon(true);
         return thread;
     });
@@ -667,7 +676,7 @@ public final class TournamentActivity extends Activity {
         new AlertDialog.Builder(this)
                 .setTitle("Tournament diagnostic log")
                 .setMessage("Log path: " + TournamentDiagnostics.getLogPath(this) +
-                        "\nPreferred shared folder: /DroidFish/error_log/\nIf shared storage is unavailable, DroidFish uses its private fallback. The log is checkpointed and retained after process termination.")
+                        "\nThe error_log folder also contains failure_report.txt with full Java exception stacks and Android process-exit details when available.\nPreferred shared folder: /DroidFish/error_log/\nIf shared storage is unavailable, DroidFish uses its private fallback. The reports are retained after process termination.")
                 .setView(scroll)
                 .setPositiveButton("Copy log", (dialog, which) -> {
                     ClipboardManager clipboard = (ClipboardManager)getSystemService(CLIPBOARD_SERVICE);
@@ -11615,12 +11624,34 @@ public final class TournamentActivity extends Activity {
                     if (resultUiMs >= 50L)
                         android.util.Log.w("CET-TournamentUI", "Game result UI work took " + resultUiMs + "ms");
                 });
-                TOURNAMENT_EXPORT_EXECUTOR.execute(() -> {
+                TournamentDiagnostics.record("PGN_EXPORT", "game_export_queued",
+                        "game=" + pairing.index + " tournament=" + tournament.title());
+                TOURNAMENT_PGN_EXPORT_EXECUTOR.execute(() -> {
+                    long exportStartedNs = System.nanoTime();
                     Exception exportError = null;
+                    TournamentDiagnostics.record("PGN_EXPORT", "game_export_worker_started",
+                            "game=" + pairing.index + " thread=" + Thread.currentThread().getName());
+                    try {
+                        File saved = saveTournamentPgnAutomatically(tournament);
+                        TournamentDiagnostics.record("PGN_EXPORT", "game_export_worker_finished",
+                                "game=" + pairing.index + " path=" +
+                                        (saved == null ? "none" : saved.getAbsolutePath()) +
+                                        " elapsedMs=" + ((System.nanoTime() - exportStartedNs) / 1_000_000L));
+                        announcePgnExportDestination(saved, pairing.index);
+                    } catch (Exception error) {
+                        exportError = error;
+                        TournamentDiagnostics.recordError("PGN_EXPORT", "game_export_worker_failed game=" + pairing.index, error);
+                    }
+                    final Exception savedError = exportError;
+                    runOnUiThread(() -> {
+                        if (isFinishing() || isDestroyed()) return;
+                        if (savedError != null && activeTournamentManager == tournament && statusText != null)
+                            statusText.setText(statusText.getText() + " · PGN auto-save failed: " + savedError.getMessage());
+                    });
+                });
+                TOURNAMENT_EXPORT_EXECUTOR.execute(() -> {
                     String standingsSummary = null;
                     HashMap<String, Integer> ranksAfterGame = null;
-                    try { saveTournamentPgnAutomatically(tournament); }
-                    catch (Exception error) { exportError = error; }
                     try {
                         List<TournamentManager.Standing> completedStandings = tournament.standings();
                         List<TournamentManager.Engine> completedEngines = tournament.engines();
@@ -11629,10 +11660,8 @@ public final class TournamentActivity extends Activity {
                         for (int i = 0; i < completedStandings.size(); i++)
                             ranksAfterGame.put(completedStandings.get(i).engineId, i + 1);
                     } catch (RuntimeException standingsError) {
-                        android.util.Log.w("CET-TournamentSave", "Could not prepare standings snapshot after Game " +
-                                (pairing.index + 1), standingsError);
+                        TournamentDiagnostics.recordError("STANDINGS", "post_game_standings_prepare_failed game=" + pairing.index, standingsError);
                     }
-                    final Exception savedError = exportError;
                     final String savedStandingsSummary = standingsSummary;
                     final HashMap<String, Integer> savedRanksAfterGame = ranksAfterGame;
                     runOnUiThread(() -> {
@@ -11643,8 +11672,6 @@ public final class TournamentActivity extends Activity {
                             mirrorRanks.putAll(savedRanksAfterGame);
                             updateMirrorRankedNames();
                         }
-                        if (savedError != null && activeTournamentManager == tournament && statusText != null)
-                            statusText.setText(statusText.getText() + " · PGN auto-save failed: " + savedError.getMessage());
                     });
                 });
             }
@@ -12095,6 +12122,9 @@ public final class TournamentActivity extends Activity {
 
     private File saveTournamentPgnAutomaticallyLocked(TournamentManager tournament) throws IOException {
         if (tournament == null) throw new IOException("No tournament is available for PGN export");
+        long exportStartedNs = System.nanoTime();
+        TournamentDiagnostics.record("PGN_EXPORT", "export_snapshot_started",
+                "tournament=" + tournament.title() + " thread=" + Thread.currentThread().getName());
         String incomingPgn = tournament.exportPgn();
         if (incomingPgn == null || incomingPgn.trim().isEmpty()) {
             TournamentDiagnostics.record("PGN_EXPORT", "export_skipped_no_completed_games",
@@ -12102,11 +12132,27 @@ public final class TournamentActivity extends Activity {
             return null;
         }
         int includedGames = countPgnRecords(incomingPgn);
+        TournamentDiagnostics.setFailureContext("pgn_export_snapshot",
+                "tournament=" + tournament.title() + " completedRecords=" + includedGames +
+                        " chars=" + incomingPgn.length());
+        TournamentDiagnostics.record("PGN_EXPORT", "export_snapshot_built",
+                "tournament=" + tournament.title() + " completedRecords=" + includedGames +
+                        " chars=" + incomingPgn.length() + " elapsedMs=" +
+                        ((System.nanoTime() - exportStartedNs) / 1_000_000L));
         String safeName = tournament.pgnFileBaseName().trim().replaceAll("[^A-Za-z0-9._ -]", "_")
                 .replaceAll("\\s+", " ").replaceAll("[ .]+$", "");
         if (safeName.isEmpty()) safeName = "Tournament";
         File pgnDir = new File(new File(Environment.getExternalStorageDirectory(), "DroidFish"), "pgn");
         File publicFile = new File(pgnDir, safeName + ".pgn");
+        int writePermission = checkCallingOrSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE);
+        int targetSdk = getApplicationInfo().targetSdkVersion;
+        TournamentDiagnostics.record("PGN_EXPORT", "shared_storage_access_context",
+                "sdk=" + android.os.Build.VERSION.SDK_INT + " targetSdk=" + targetSdk +
+                        " writeExternalStoragePermission=" +
+                        (writePermission == android.content.pm.PackageManager.PERMISSION_GRANTED ? "GRANTED" : "DENIED") +
+                        " externalState=" + Environment.getExternalStorageState() +
+                        " requestedDirectory=" + pgnDir.getAbsolutePath() +
+                        " directoryExists=" + pgnDir.isDirectory() + " canWrite=" + pgnDir.canWrite());
         try {
             if (tournament.format() == TournamentManager.Format.CUP) {
                 String chosenBase = tournament.cupPgnFileBaseName();
@@ -12140,10 +12186,18 @@ public final class TournamentActivity extends Activity {
                     publicFile = candidate;
                 }
             }
+            TournamentDiagnostics.setFailureContext("pgn_export_public_write",
+                    "path=" + publicFile.getAbsolutePath() + " games=" + includedGames);
+            TournamentDiagnostics.record("PGN_EXPORT", "shared_destination_write_started",
+                    "path=" + publicFile.getAbsolutePath() + " exists=" + publicFile.exists() +
+                            " directoryWritable=" + (pgnDir.isDirectory() && pgnDir.canWrite()));
             File saved = writeMergedPgnAtomically(publicFile, incomingPgn);
             TournamentDiagnostics.record("PGN_EXPORT", "completed_games_exported",
                     "tournament=" + tournament.title() + " games=" + includedGames +
                             " destination=shared path=" + saved.getAbsolutePath() + " bytes=" + saved.length());
+            TournamentDiagnostics.setFailureContext("pgn_export_committed",
+                    "tournament=" + tournament.title() + " games=" + includedGames +
+                            " path=" + saved.getAbsolutePath() + " bytes=" + saved.length());
             return saved;
         } catch (IOException | SecurityException publicPathError) {
             TournamentDiagnostics.recordError("PGN_EXPORT",
@@ -12151,6 +12205,10 @@ public final class TournamentActivity extends Activity {
             // Preserve the existing app-specific fallback, but record its exact
             // destination so it is never mistaken for /DroidFish/pgn.
             File appDir = getExternalFilesDir("pgn");
+            TournamentDiagnostics.record("PGN_EXPORT", "using_app_specific_fallback",
+                    "sharedPath=" + publicFile.getAbsolutePath() + " sharedFailure=" +
+                            publicPathError.getClass().getName() + ":" + publicPathError.getMessage() +
+                            " fallbackPath=" + (appDir == null ? "unavailable" : appDir.getAbsolutePath()));
             if (appDir == null)
                 throw new IOException("Cannot access DroidFish/pgn or app PGN folder", publicPathError);
             if (!appDir.exists() && !appDir.mkdirs() && !appDir.isDirectory())
@@ -12161,6 +12219,9 @@ public final class TournamentActivity extends Activity {
                 TournamentDiagnostics.record("PGN_EXPORT", "completed_games_exported_to_private_fallback",
                         "tournament=" + tournament.title() + " games=" + includedGames +
                                 " destination=app_specific path=" + saved.getAbsolutePath() + " bytes=" + saved.length());
+                TournamentDiagnostics.setFailureContext("pgn_export_committed_fallback",
+                        "tournament=" + tournament.title() + " games=" + includedGames +
+                                " path=" + saved.getAbsolutePath() + " bytes=" + saved.length());
                 return saved;
             } catch (IOException fallbackError) {
                 IOException combinedError = new IOException(
@@ -12171,6 +12232,28 @@ public final class TournamentActivity extends Activity {
                 throw combinedError;
             }
         }
+    }
+
+    /** Tell the user once per process if a valid PGN was saved outside the requested
+     * shared DroidFish/pgn directory. The exact alternate location is also logged. */
+    private void announcePgnExportDestination(File saved, int gameIndex) {
+        if (saved == null) return;
+        File sharedDirectory = new File(new File(Environment.getExternalStorageDirectory(), "DroidFish"), "pgn");
+        String sharedPath = sharedDirectory.getAbsolutePath() + File.separator;
+        String savedPath = saved.getAbsolutePath();
+        if (savedPath.startsWith(sharedPath)) return;
+        synchronized (TournamentActivity.class) {
+            if (savedPath.equals(lastPgnFallbackNoticePathShown)) return;
+            lastPgnFallbackNoticePathShown = savedPath;
+        }
+        TournamentDiagnostics.record("PGN_EXPORT", "user_notified_private_pgn_destination",
+                "game=" + gameIndex + " path=" + savedPath + " expectedSharedDirectory=" + sharedDirectory.getAbsolutePath());
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            Toast.makeText(TournamentActivity.this,
+                    "PGN saved outside DroidFish/pgn. Actual location: " + savedPath,
+                    Toast.LENGTH_LONG).show();
+        });
     }
 
     /** Reconcile completed PGNs whenever a saved event is opened, even if the prior
@@ -12185,13 +12268,19 @@ public final class TournamentActivity extends Activity {
         }
         TournamentDiagnostics.record("PGN_EXPORT", "reconciliation_queued",
                 "reason=" + reason + " tournament=" + tournament.title() + " games=" + completedGames);
-        TOURNAMENT_EXPORT_EXECUTOR.execute(() -> {
+        TOURNAMENT_PGN_EXPORT_EXECUTOR.execute(() -> {
             long startedNs = System.nanoTime();
+            TournamentDiagnostics.record("PGN_EXPORT", "reconciliation_worker_started",
+                    "reason=" + reason + " tournament=" + tournament.title() +
+                            " games=" + completedGames + " thread=" + Thread.currentThread().getName());
+            TournamentDiagnostics.setFailureContext("pgn_reconciliation_worker",
+                    "reason=" + reason + " tournament=" + tournament.title() + " games=" + completedGames);
             try {
                 File saved = saveTournamentPgnAutomatically(tournament);
                 TournamentDiagnostics.record("PGN_EXPORT", "reconciliation_finished",
                         "reason=" + reason + " tournament=" + tournament.title() +
                                 " path=" + (saved == null ? "none" : saved.getAbsolutePath()) +
+                                " bytes=" + (saved == null ? 0L : saved.length()) +
                                 " elapsedMs=" + ((System.nanoTime() - startedNs) / 1_000_000L));
             } catch (Exception error) {
                 TournamentDiagnostics.recordError("PGN_EXPORT",
@@ -12233,7 +12322,20 @@ public final class TournamentActivity extends Activity {
         String existing = target.exists() ? readPgnText(target) : "";
         String mergedPgn = mergePgnGames(existing, incomingPgn);
         byte[] bytes = mergedPgn.getBytes(Charset.forName("UTF-8"));
+        int expectedRecords = countPgnRecords(mergedPgn);
+        TournamentDiagnostics.record("PGN_EXPORT", "atomic_file_publish_started",
+                "path=" + target.getAbsolutePath() + " expectedRecords=" + expectedRecords +
+                        " bytes=" + bytes.length);
         writeSyncedAtomically(target, bytes);
+        if (!target.isFile() || target.length() != bytes.length)
+            throw new IOException("Published PGN verification failed at " + target.getAbsolutePath() +
+                    " expectedBytes=" + bytes.length + " actualBytes=" + (target.isFile() ? target.length() : -1));
+        int actualRecords = countPgnRecords(readPgnText(target));
+        if (actualRecords != expectedRecords)
+            throw new IOException("Published PGN record count mismatch at " + target.getAbsolutePath() +
+                    " expected=" + expectedRecords + " actual=" + actualRecords);
+        TournamentDiagnostics.record("PGN_EXPORT", "atomic_file_publish_verified",
+                "path=" + target.getAbsolutePath() + " records=" + actualRecords + " bytes=" + target.length());
         return target;
     }
 

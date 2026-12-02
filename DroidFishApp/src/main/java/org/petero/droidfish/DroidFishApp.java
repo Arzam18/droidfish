@@ -28,6 +28,8 @@ import android.os.Build;
 import android.preference.PreferenceManager;
 import android.widget.Toast;
 
+import org.petero.droidfish.tournament.TournamentDiagnostics;
+
 import java.util.Locale;
 
 public class DroidFishApp extends Application {
@@ -37,6 +39,15 @@ public class DroidFishApp extends Application {
     public DroidFishApp() {
         super();
         appContext = this;
+    }
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        // Install diagnostics before any Activity, service, engine or worker can
+        // fail. This also lets the next process collect Android's historical exit
+        // reason after a native crash, ANR, low-memory kill or Java crash.
+        TournamentDiagnostics.initialize(this);
     }
 
     /** Get the application context. */
