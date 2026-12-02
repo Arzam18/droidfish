@@ -399,6 +399,7 @@ public final class TournamentActivity extends Activity {
         thread.setDaemon(true);
         return thread;
     });
+    private static final Object TOURNAMENT_PGN_EXPORT_LOCK = new Object();
     private static final ExecutorService TOURNAMENT_EXPORT_EXECUTOR = Executors.newSingleThreadExecutor(r -> {
         Thread thread = new Thread(() -> {
             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
@@ -10301,6 +10302,7 @@ public final class TournamentActivity extends Activity {
     }
 
     private void showSavedTournamentActions(String fileName, TournamentManager saved) {
+        enqueueTournamentPgnReconciliation(saved, "saved_tournament_selected");
         final boolean completedArchive = TournamentManager.isCompletedTournament(this, fileName) || saved.isComplete();
         final String[] actions = completedArchive
                 ? new String[]{"View completed tournament"}
@@ -10759,6 +10761,8 @@ public final class TournamentActivity extends Activity {
 
     /** Keep the app process at foreground priority while its tournament runner is active. */
     private void startTournamentForegroundProtection() {
+        TournamentDiagnostics.record("PROCESS", "foreground_service_start_requested",
+                "runnerPresent=" + (runner != null) + " paused=" + (runner != null && runner.isPaused()));
         Intent service = new Intent(this, TournamentKeepAliveService.class);
         try {
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O)
@@ -10773,6 +10777,7 @@ public final class TournamentActivity extends Activity {
     }
 
     private void stopTournamentForegroundProtection() {
+        TournamentDiagnostics.record("PROCESS", "foreground_service_stop_requested", "user pause/stop or runner finished");
         try { stopService(new Intent(this, TournamentKeepAliveService.class)); }
         catch (RuntimeException error) {
             TournamentDiagnostics.recordError("PROCESS", "foreground_service_stop_failed", error);
@@ -12077,40 +12082,54 @@ public final class TournamentActivity extends Activity {
         updateExpandedBoardControls();
     }
 
-    /** Rewrite the cumulative PGN after every completed game, avoiding duplicate append on resume. */
+    /**
+     * Rewrite the cumulative PGN from the authoritative completed-game records.
+     * The snapshot is captured once so the exported game count and bytes describe
+     * the same manager state.
+     */
     private File saveTournamentPgnAutomatically(TournamentManager tournament) throws IOException {
+        synchronized (TOURNAMENT_PGN_EXPORT_LOCK) {
+            return saveTournamentPgnAutomaticallyLocked(tournament);
+        }
+    }
+
+    private File saveTournamentPgnAutomaticallyLocked(TournamentManager tournament) throws IOException {
+        if (tournament == null) throw new IOException("No tournament is available for PGN export");
+        String incomingPgn = tournament.exportPgn();
+        if (incomingPgn == null || incomingPgn.trim().isEmpty()) {
+            TournamentDiagnostics.record("PGN_EXPORT", "export_skipped_no_completed_games",
+                    "tournament=" + tournament.title());
+            return null;
+        }
+        int includedGames = countPgnRecords(incomingPgn);
         String safeName = tournament.pgnFileBaseName().trim().replaceAll("[^A-Za-z0-9._ -]", "_")
                 .replaceAll("\\s+", " ").replaceAll("[ .]+$", "");
         if (safeName.isEmpty()) safeName = "Tournament";
-        byte[] bytes = tournament.exportPgn().getBytes(Charset.forName("UTF-8"));
         File pgnDir = new File(new File(Environment.getExternalStorageDirectory(), "DroidFish"), "pgn");
-        File publicFile;
-        if (tournament.format() == TournamentManager.Format.CUP) {
-            String chosenBase = tournament.cupPgnFileBaseName();
-            if (chosenBase.isEmpty()) {
-                String candidateBase = safeName;
-                int suffix = 2;
-                File appPgnDir = getExternalFilesDir("pgn");
-                while (new File(pgnDir, candidateBase + ".pgn").exists() ||
-                        (appPgnDir != null && new File(appPgnDir, candidateBase + ".pgn").exists())) {
-                    candidateBase = safeName + " (" + suffix++ + ")";
+        File publicFile = new File(pgnDir, safeName + ".pgn");
+        try {
+            if (tournament.format() == TournamentManager.Format.CUP) {
+                String chosenBase = tournament.cupPgnFileBaseName();
+                if (chosenBase.isEmpty()) {
+                    String candidateBase = safeName;
+                    int suffix = 2;
+                    File appPgnDir = getExternalFilesDir("pgn");
+                    while (new File(pgnDir, candidateBase + ".pgn").exists() ||
+                            (appPgnDir != null && new File(appPgnDir, candidateBase + ".pgn").exists())) {
+                        candidateBase = safeName + " (" + suffix++ + ")";
+                    }
+                    try {
+                        tournament.setCupPgnFileBaseNameIfEmpty(candidateBase);
+                    } catch (JSONException e) {
+                        throw new IOException("Unable to save Cup PGN filename", e);
+                    }
+                    chosenBase = tournament.cupPgnFileBaseName();
                 }
-                try {
-                    tournament.setCupPgnFileBaseNameIfEmpty(candidateBase);
-                } catch (JSONException e) {
-                    // Keep the PGN save API's IOException contract while preserving
-                    // the underlying JSON persistence failure for diagnostics.
-                    throw new IOException("Unable to save Cup PGN filename", e);
-                }
-                chosenBase = tournament.cupPgnFileBaseName();
-            }
-            safeName = chosenBase;
-            publicFile = new File(pgnDir, safeName + ".pgn");
-        } else {
-            publicFile = new File(pgnDir, safeName + ".pgn");
-            // Preserve an unrelated PGN with the same filename; other formats retain
-            // their historical single-Event filename matching behavior.
-            if (publicFile.exists()) {
+                safeName = chosenBase;
+                publicFile = new File(pgnDir, safeName + ".pgn");
+            } else if (publicFile.exists()) {
+                // Preserve an unrelated PGN with the same filename; other formats retain
+                // their historical single-Event filename matching behavior.
                 String existing = readPgnText(publicFile);
                 String eventTag = "[Event \"" + tournament.title().replace("\\", "\\\\").replace("\"", "\\\"") + "\"]";
                 if (!existing.contains(eventTag)) {
@@ -12121,25 +12140,128 @@ public final class TournamentActivity extends Activity {
                     publicFile = candidate;
                 }
             }
-        }
-        try {
-            File dir = publicFile.getParentFile();
-            if (dir != null && !dir.exists() && !dir.mkdirs() && !dir.isDirectory())
-                throw new IOException("Cannot create " + dir.getAbsolutePath());
-            String mergedPgn = mergePgnGames(publicFile.exists() ? readPgnText(publicFile) : "", tournament.exportPgn());
-            writeSynced(publicFile, mergedPgn.getBytes(Charset.forName("UTF-8")));
-            return publicFile;
+            File saved = writeMergedPgnAtomically(publicFile, incomingPgn);
+            TournamentDiagnostics.record("PGN_EXPORT", "completed_games_exported",
+                    "tournament=" + tournament.title() + " games=" + includedGames +
+                            " destination=shared path=" + saved.getAbsolutePath() + " bytes=" + saved.length());
+            return saved;
         } catch (IOException | SecurityException publicPathError) {
-            // Android may deny legacy shared-storage writes. Keep auto-save working in the
-            // app-specific external folder rather than losing the completed tournament PGN.
+            TournamentDiagnostics.recordError("PGN_EXPORT",
+                    "shared_pgn_folder_write_failed path=" + publicFile.getAbsolutePath(), publicPathError);
+            // Preserve the existing app-specific fallback, but record its exact
+            // destination so it is never mistaken for /DroidFish/pgn.
             File appDir = getExternalFilesDir("pgn");
-            if (appDir == null) throw new IOException("Cannot access DroidFish/pgn or app PGN folder", publicPathError);
+            if (appDir == null)
+                throw new IOException("Cannot access DroidFish/pgn or app PGN folder", publicPathError);
             if (!appDir.exists() && !appDir.mkdirs() && !appDir.isDirectory())
                 throw new IOException("Cannot create app PGN folder", publicPathError);
             File fallback = new File(appDir, safeName + ".pgn");
-            String mergedPgn = mergePgnGames(fallback.exists() ? readPgnText(fallback) : "", tournament.exportPgn());
-            writeSynced(fallback, mergedPgn.getBytes(Charset.forName("UTF-8")));
-            return fallback;
+            try {
+                File saved = writeMergedPgnAtomically(fallback, incomingPgn);
+                TournamentDiagnostics.record("PGN_EXPORT", "completed_games_exported_to_private_fallback",
+                        "tournament=" + tournament.title() + " games=" + includedGames +
+                                " destination=app_specific path=" + saved.getAbsolutePath() + " bytes=" + saved.length());
+                return saved;
+            } catch (IOException fallbackError) {
+                IOException combinedError = new IOException(
+                        "Fallback PGN path also failed after shared path error: " + publicPathError.getMessage(),
+                        fallbackError);
+                TournamentDiagnostics.recordError("PGN_EXPORT",
+                        "shared_and_fallback_pgn_export_failed tournament=" + tournament.title(), combinedError);
+                throw combinedError;
+            }
+        }
+    }
+
+    /** Reconcile completed PGNs whenever a saved event is opened, even if the prior
+     * process died after committing a result but before its background export ran. */
+    private void enqueueTournamentPgnReconciliation(TournamentManager tournament, String reason) {
+        if (tournament == null) return;
+        final int completedGames = completedPgnGameCount(tournament);
+        if (completedGames == 0) {
+            TournamentDiagnostics.record("PGN_EXPORT", "reconciliation_skipped_no_completed_games",
+                    "reason=" + reason + " tournament=" + tournament.title());
+            return;
+        }
+        TournamentDiagnostics.record("PGN_EXPORT", "reconciliation_queued",
+                "reason=" + reason + " tournament=" + tournament.title() + " games=" + completedGames);
+        TOURNAMENT_EXPORT_EXECUTOR.execute(() -> {
+            long startedNs = System.nanoTime();
+            try {
+                File saved = saveTournamentPgnAutomatically(tournament);
+                TournamentDiagnostics.record("PGN_EXPORT", "reconciliation_finished",
+                        "reason=" + reason + " tournament=" + tournament.title() +
+                                " path=" + (saved == null ? "none" : saved.getAbsolutePath()) +
+                                " elapsedMs=" + ((System.nanoTime() - startedNs) / 1_000_000L));
+            } catch (Exception error) {
+                TournamentDiagnostics.recordError("PGN_EXPORT",
+                        "reconciliation_failed reason=" + reason + " tournament=" + tournament.title(), error);
+                android.util.Log.e("CET-TournamentPGN", "PGN reconciliation failed for " + tournament.title(), error);
+            }
+        });
+    }
+
+    private int completedPgnGameCount(TournamentManager tournament) {
+        int count = 0;
+        for (TournamentManager.Pairing pairing : tournament.pairings())
+            if (pairing.isComplete() && pairing.pgn != null && !pairing.pgn.trim().isEmpty()) count++;
+        return count;
+    }
+
+    private int countPgnRecords(String pgn) {
+        if (pgn == null || pgn.trim().isEmpty()) return 0;
+        java.util.regex.Matcher matcher = java.util.regex.Pattern.compile("(?m)^\\[Event\\s").matcher(pgn);
+        int count = 0;
+        while (matcher.find()) count++;
+        return count == 0 ? 1 : count;
+    }
+
+    /** Recover a prior complete export if the process died between moving the old
+     * destination to backup and publishing the new temporary file. */
+    private void recoverPgnExportTarget(File target) throws IOException {
+        File parent = target.getParentFile();
+        File backup = new File(parent, "." + target.getName() + ".bak");
+        if (!target.exists() && backup.isFile() && !backup.renameTo(target))
+            throw new IOException("Could not restore previous PGN export from " + backup.getAbsolutePath());
+    }
+
+    private File writeMergedPgnAtomically(File target, String incomingPgn) throws IOException {
+        File parent = target.getParentFile();
+        if (parent != null && !parent.exists() && !parent.mkdirs() && !parent.isDirectory())
+            throw new IOException("Cannot create " + parent.getAbsolutePath());
+        recoverPgnExportTarget(target);
+        String existing = target.exists() ? readPgnText(target) : "";
+        String mergedPgn = mergePgnGames(existing, incomingPgn);
+        byte[] bytes = mergedPgn.getBytes(Charset.forName("UTF-8"));
+        writeSyncedAtomically(target, bytes);
+        return target;
+    }
+
+    /** Write and fsync a same-directory temporary file before replacing the public
+     * PGN. Keep one hidden prior copy so an interrupted rename is recoverable. */
+    private void writeSyncedAtomically(File target, byte[] bytes) throws IOException {
+        File parent = target.getParentFile();
+        if (parent == null) throw new IOException("PGN destination has no parent directory");
+        File temporary = File.createTempFile("." + target.getName() + ".", ".tmp", parent);
+        File backup = new File(parent, "." + target.getName() + ".bak");
+        boolean originalMoved = false;
+        try {
+            writeSynced(temporary, bytes);
+            if (temporary.length() != bytes.length)
+                throw new IOException("Temporary PGN size verification failed");
+            if (target.exists()) {
+                if (backup.exists() && !backup.delete())
+                    throw new IOException("Could not rotate previous PGN backup " + backup.getAbsolutePath());
+                if (!target.renameTo(backup))
+                    throw new IOException("Could not preserve previous PGN export " + target.getAbsolutePath());
+                originalMoved = true;
+            }
+            if (!temporary.renameTo(target)) {
+                if (originalMoved && backup.exists() && !target.exists()) backup.renameTo(target);
+                throw new IOException("Could not publish completed PGN export " + target.getAbsolutePath());
+            }
+        } finally {
+            if (temporary.exists()) temporary.delete();
         }
     }
 
@@ -12270,6 +12392,8 @@ public final class TournamentActivity extends Activity {
                 " runnerPresent=" + (runner != null) + " paused=" + (runner != null && runner.isPaused()) +
                 " finished=" + (runner != null && runner.isFinished()) + " stopped=" + (runner != null && runner.isStopped()));
         restoreBoardSelectionState();
+        if (runner != null && !runner.isPaused() && !runner.isFinished() && !runner.isStopped())
+            startTournamentForegroundProtection();
         scheduleEngineAnalysisUiDrain();
         if (isMirrorShowing() && mirrorAnalysisOn && mirrorAnalysisEngineActive) startMirrorAnalysis();
         // A running runner remains running across Home/Recents. A manually paused

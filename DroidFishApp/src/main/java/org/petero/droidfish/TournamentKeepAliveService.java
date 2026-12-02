@@ -8,6 +8,9 @@ import android.app.Service;
 import android.content.Intent;
 import android.os.Build;
 import android.os.IBinder;
+import android.os.PowerManager;
+
+import org.petero.droidfish.tournament.TournamentDiagnostics;
 
 /**
  * Foreground process protection while a tournament runner is active.
@@ -17,6 +20,7 @@ import android.os.IBinder;
 public final class TournamentKeepAliveService extends Service {
     private static final int NOTIFICATION_ID = 4102;
     private static final String CHANNEL_ID = "droidfish_tournament_running";
+    private PowerManager.WakeLock tournamentWakeLock;
 
     @Override public void onCreate() {
         super.onCreate();
@@ -28,6 +32,12 @@ public final class TournamentKeepAliveService extends Service {
             NotificationManager manager = getSystemService(NotificationManager.class);
             if (manager != null) manager.createNotificationChannel(channel);
         }
+        PowerManager powerManager = (PowerManager)getSystemService(POWER_SERVICE);
+        if (powerManager != null) {
+            tournamentWakeLock = powerManager.newWakeLock(
+                    PowerManager.PARTIAL_WAKE_LOCK, getPackageName() + ":TournamentCpu");
+            tournamentWakeLock.setReferenceCounted(false);
+        }
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
@@ -35,6 +45,12 @@ public final class TournamentKeepAliveService extends Service {
         // process. Do not display a misleading notification for a runner that
         // no longer exists; the saved game checkpoint is resumed by the Activity.
         if (intent == null) {
+            // Android may recreate a START_STICKY service after process death. The
+            // Activity-owned runner is gone in that case, so do not hold the CPU
+            // awake or advertise a tournament that is no longer running.
+            releaseTournamentWakeLock();
+            TournamentDiagnostics.record("PROCESS", "foreground_service_restarted_without_runner",
+                    "service stopped; saved move checkpoint remains available");
             stopSelf(startId);
             return START_NOT_STICKY;
         }
@@ -58,10 +74,34 @@ public final class TournamentKeepAliveService extends Service {
             builder.setCategory(Notification.CATEGORY_SERVICE);
         Notification notification = builder.build();
         startForeground(NOTIFICATION_ID, notification);
+        acquireTournamentWakeLock();
+        TournamentDiagnostics.record("PROCESS", "foreground_service_active",
+                "notification=true partialWakeLock=" +
+                        (tournamentWakeLock != null && tournamentWakeLock.isHeld()));
         return START_STICKY;
     }
 
+    private void acquireTournamentWakeLock() {
+        try {
+            if (tournamentWakeLock != null && !tournamentWakeLock.isHeld())
+                tournamentWakeLock.acquire();
+        } catch (RuntimeException error) {
+            TournamentDiagnostics.recordError("PROCESS", "partial_wake_lock_acquire_failed", error);
+        }
+    }
+
+    private void releaseTournamentWakeLock() {
+        try {
+            if (tournamentWakeLock != null && tournamentWakeLock.isHeld())
+                tournamentWakeLock.release();
+        } catch (RuntimeException error) {
+            TournamentDiagnostics.recordError("PROCESS", "partial_wake_lock_release_failed", error);
+        }
+    }
+
     @Override public void onDestroy() {
+        releaseTournamentWakeLock();
+        TournamentDiagnostics.record("PROCESS", "foreground_service_destroyed", "wakeLockReleased=true");
         stopForeground(true);
         super.onDestroy();
     }
