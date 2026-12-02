@@ -21,6 +21,8 @@ import org.petero.droidfish.gamelogic.TimeControlData;
 
 import java.io.IOException;
 import org.json.JSONException;
+import org.json.JSONArray;
+import org.json.JSONObject;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Map;
@@ -37,6 +39,8 @@ import java.util.concurrent.RejectedExecutionException;
 public final class TournamentRunner {
     public interface Listener {
         void onGameStarted(TournamentManager.Pairing pairing, String whiteName, String blackName);
+        /** A previously active game was reconstructed from its durable checkpoint. */
+        default void onGameRecovered(TournamentManager.Pairing pairing, int restoredPlies) { }
         /** Current tournament position, copied so the UI can safely render it. */
         void onPositionChanged(Position position, boolean whiteToMove, long whiteTimeMs, long blackTimeMs,
                                String whiteName, String blackName, String pgnMoves);
@@ -134,6 +138,14 @@ public final class TournamentRunner {
     /** Opening plies applied before the runner starts its first engine search. */
     private int openingPliesApplied;
     private String currentOpeningName = "Starting position";
+    /** Stable pre-opening position and main-line SAN/comments for exact crash recovery. */
+    private String recoveryStartFen = "";
+    private String recoveryVariantName = "";
+    private final ArrayList<String> recoveryMoves = new ArrayList<>();
+    private final ArrayList<String> recoveryComments = new ArrayList<>();
+    private final ArrayList<Long> recoveryMoveClockMs = new ArrayList<>();
+    private boolean checkpointReadFailed;
+    private boolean recoveryGameReadyForCheckpoint;
     private String latestWhiteAnalysis = "WHITE analysis waiting…";
     private String latestBlackAnalysis = "BLACK analysis waiting…";
     private long lastMoveTimeMs;
@@ -306,6 +318,8 @@ public final class TournamentRunner {
         TournamentDiagnostics.setTournamentState("paused", "runner pause requested");
         turnGeneration++;
         if (clock != null) clock.pause();
+        // Persist the stable board and settled clock values at an intentional pause.
+        persistActiveGameCheckpoint();
         // Keep both UCI processes loaded. Stop only their current searches; pause/resume
         // should not pay the engine startup and NNUE-loading cost again.
         whitePlayer.stopSearch();
@@ -402,6 +416,7 @@ public final class TournamentRunner {
         nextGamePending = false;
         turnGeneration++;
         if (clock != null) clock.pause();
+        persistActiveGameCheckpoint();
         whitePlayer.shutdownEngine();
         blackPlayer.shutdownEngine();
         engineRuleExecutor.shutdown();
@@ -498,6 +513,9 @@ public final class TournamentRunner {
             if (result == null || !Boolean.TRUE.equals(result.first) || result.second == null) break;
             applied++;
             addCurrentMoveComment("Book.");
+            recoveryMoves.add(san);
+            recoveryComments.add("Book.");
+            recoveryMoveClockMs.add(lastMoveRemainingTimeMs());
             long whiteMs = clock == null || !usesClock() ? 0L : clock.remainingMs(true);
             long blackMs = clock == null || !usesClock() ? 0L : clock.remainingMs(false);
             listener.onPositionChanged(new Position(game.currPos()), game.currPos().whiteMove, whiteMs, blackMs,
@@ -557,6 +575,11 @@ public final class TournamentRunner {
             listener.onTournamentFinished();
             return;
         }
+        recoveryGameReadyForCheckpoint = false;
+        recoveryStartFen = "";
+        recoveryMoves.clear();
+        recoveryComments.clear();
+        recoveryMoveClockMs.clear();
         long activePairingStartedNs = System.nanoTime();
         try {
             tournament.setActivePairing(pairing.index);
@@ -577,6 +600,7 @@ public final class TournamentRunner {
         else
             tc.setTimeControl((int)baseTimeMs, 0, (int)incrementMs);
         game = new Game(new EmptyPgnReceiver(), tc);
+        recoveryVariantName = "";
         String customFen = tournament.openingFen().trim().replaceAll("\\s+", " ");
         boolean customFenActive = !customFen.isEmpty();
         boolean externalOpeningActive = !openingPgn.trim().isEmpty() || !tournament.openingBinPath().trim().isEmpty();
@@ -590,15 +614,16 @@ public final class TournamentRunner {
             if (customFenActive) {
                 Position customPosition = TextIO.readFEN(customFen);
                 game.setPos(customPosition);
-                if (customPosition.isChess960()) game.tree.setTournamentVariant("Chess960 (Custom FEN)");
-                else game.tree.setTournamentVariant("Custom FEN");
+                recoveryVariantName = customPosition.isChess960() ? "Chess960 (Custom FEN)" : "Custom FEN";
+                game.tree.setTournamentVariant(recoveryVariantName);
                 currentOpeningName = "Custom FEN";
             } else if (generatedVariantActive) {
                 switch (tournament.startPositionMode()) {
                     case CHESS960: {
                         int id = ((tournament.chess960StartId() - 1 + pairing.index) % 960) + 1;
                         game.setPos(TextIO.readFEN(Chess960Position.fenForId(id)));
-                        game.tree.setTournamentVariant("Chess960");
+                        recoveryVariantName = "Chess960";
+                        game.tree.setTournamentVariant(recoveryVariantName);
                         currentOpeningName = "Chess960 #" + id;
                         break;
                     }
@@ -608,7 +633,8 @@ public final class TournamentRunner {
                         game.setPos(TextIO.readFEN(generatedPair.fen));
                         // Keep Chess960 in the tag so saved/reloaded games restore the
                         // special castling state, while retaining the DFRC identity.
-                        game.tree.setTournamentVariant("Chess960 (Double Fischer Random Chess)");
+                        recoveryVariantName = "Chess960 (Double Fischer Random Chess)";
+                        game.tree.setTournamentVariant(recoveryVariantName);
                         currentOpeningName = "DFRC W#" + generatedPair.whiteId + " / B#" + generatedPair.blackId;
                         break;
                     }
@@ -616,7 +642,8 @@ public final class TournamentRunner {
                         generatedPair = TournamentPositionGenerator.chess324(tournament.startingPositionSeed(),
                                 tournament.positionPairSequenceIndex(pairing));
                         game.setPos(TextIO.readFEN(generatedPair.fen));
-                        game.tree.setTournamentVariant("Chess324 (Kaufman)");
+                        recoveryVariantName = "Chess324 (Kaufman)";
+                        game.tree.setTournamentVariant(recoveryVariantName);
                         currentOpeningName = "Chess324 W#" + generatedPair.whiteId + " / B#" + generatedPair.blackId;
                         break;
                     }
@@ -629,9 +656,13 @@ public final class TournamentRunner {
             listener.onError("Could not create the configured tournament starting position", invalidStartPosition);
             stop(); return;
         }
+        recoveryStartFen = TextIO.toFEN(game.currPos());
+        recoveryMoves.clear();
+        recoveryComments.clear();
+        recoveryMoveClockMs.clear();
         TournamentDiagnostics.record("GAME", "starting_position_prepared", "game=" + pairing.index +
                 " elapsedMs=" + ((System.nanoTime() - positionPreparationStartedNs) / 1_000_000L) +
-                " fen=" + TextIO.toFEN(game.currPos()));
+                " fen=" + recoveryStartFen);
         game.tree.setPlayerNames(whiteEngine.displayName, blackEngine.displayName);
         synchronized (analysisHistoryLock) {
             positionHistory.clear(); whiteAnalysisHistory.clear(); blackAnalysisHistory.clear(); moveTimeHistory.clear();
@@ -689,9 +720,26 @@ public final class TournamentRunner {
         // clears its previous game's move history in onGameStarted.
         listener.onGameStarted(pairing, whiteEngine.displayName, blackEngine.displayName);
         long openingPlaybackStartedNs = System.nanoTime();
-        int appliedPlies = (customFenActive || generatedVariantActive) ? 0 : applyAssignedOpening(pairing.openingSanLine);
-        synchronized (analysisHistoryLock) { openingPliesApplied = appliedPlies; }
-        TournamentDiagnostics.record("OPENING", "opening_applied", "game=" + pairing.index + " plies=" + appliedPlies +
+        boolean recovered = restoreActiveGameCheckpoint();
+        if (stopped) return;
+        int appliedPlies;
+        if (recovered) {
+            appliedPlies = openingPliesApplied;
+            TournamentDiagnostics.record("RECOVERY", "active_game_position_restored", "game=" + pairing.index +
+                    " plies=" + recoveryMoves.size() + " openingPlies=" + appliedPlies +
+                    " fen=" + TextIO.toFEN(game.currPos()));
+            listener.onPositionChanged(new Position(game.currPos()), game.currPos().whiteMove,
+                    usesClock() ? clock.remainingMs(true) : 0L, usesClock() ? clock.remainingMs(false) : 0L,
+                    whiteEngine.displayName, blackEngine.displayName, currentPgnMoves(), game.getLastMove());
+            listener.onGameRecovered(pairing, recoveryMoves.size());
+        } else {
+            appliedPlies = (customFenActive || generatedVariantActive) ? 0 : applyAssignedOpening(pairing.openingSanLine);
+            synchronized (analysisHistoryLock) { openingPliesApplied = appliedPlies; }
+        }
+        if (stopped) return;
+        recoveryGameReadyForCheckpoint = true;
+        TournamentDiagnostics.record("OPENING", recovered ? "opening_restored_from_checkpoint" : "opening_applied",
+                "game=" + pairing.index + " plies=" + appliedPlies +
                 " elapsedMs=" + ((System.nanoTime() - openingPlaybackStartedNs) / 1_000_000L));
         if (!customFenActive && !generatedVariantActive && appliedPlies == 0 && pairing.openingSanLine != null && !pairing.openingSanLine.trim().isEmpty()) {
             listener.onError("The saved opening assignment for Game " + (pairing.index + 1) +
@@ -703,7 +751,7 @@ public final class TournamentRunner {
             finishCurrentGame(resultForState(game.getGameState()));
             return;
         }
-        if (tournament.timeMode() == TournamentManager.TimeMode.MOVE_PERIOD) {
+        if (!recovered && tournament.timeMode() == TournamentManager.TimeMode.MOVE_PERIOD) {
             // Opening PGN/BIN plies are already present on the board before the engines
             // start. Count those completed moves toward each side's first time control.
             Position openingPosition = game.currPos();
@@ -711,7 +759,8 @@ public final class TournamentRunner {
             int completedWhiteMoves = completedBlackMoves + (openingPosition.whiteMove ? 0 : 1);
             clock.setMovesPlayed(completedWhiteMoves, completedBlackMoves);
         }
-        recordPosition(0);
+        if (!recovered) recordPosition(0);
+        persistActiveGameCheckpoint();
         TournamentDiagnostics.record("GAME", "position_history_initialized", "game=" + pairing.index +
                 " positions=" + positionHistory.size() + " elapsedSinceLoadMs=" +
                 ((System.nanoTime() - gameLoadStartedNs) / 1_000_000L));
@@ -901,6 +950,7 @@ public final class TournamentRunner {
             return;
         }
         turnGeneration++; // Invalidate this turn's watchdog before changing the board.
+        Position beforeMove = new Position(game.currPos());
         Pair<Boolean, Move> result = game.processString(cmd);
         if (result == null || !Boolean.TRUE.equals(result.first)) {
             // Illegal engine output is a loss for the engine that produced it.
@@ -914,7 +964,19 @@ public final class TournamentRunner {
         if (analysisAtBestMove != null && !analysisAtBestMove.trim().isEmpty())
             listener.onEngineAnalysis(whiteEngineSide, analysisAtBestMove);
         addMoveAnalysisComment(whiteEngineSide, lastMoveTimeMs, analysisAtBestMove);
+        if (result.second != null) {
+            String san = TextIO.moveToString(beforeMove, result.second, false, false);
+            if (san != null && !san.trim().isEmpty()) {
+                recoveryMoves.add(san);
+                recoveryComments.add(lastMoveComment());
+                recoveryMoveClockMs.add(lastMoveRemainingTimeMs());
+            }
+        }
         recordPosition(lastMoveTimeMs);
+        // Only a real board move is a stable resumable checkpoint. A terminal
+        // non-move command (for example resign) is committed as a result below;
+        // do not overwrite the prior playable position before that commit.
+        if (result.second != null) persistActiveGameCheckpoint();
         if (fastWinPendingResult != null && !fastWinAwaitingPostMoveEval &&
                 whiteEngineSide == fastWinConfirmingMoverWhite) {
             // The threshold-agreeing side has now completed its required move.
@@ -940,6 +1002,210 @@ public final class TournamentRunner {
             return;
         }
         requestMove(game.currPos().whiteMove);
+    }
+
+    /** Last move's already-written PGN comment, retained across an interrupted game. */
+    private String lastMoveComment() {
+        try {
+            Pair<java.util.List<GameTree.Node>, Integer> list = game.tree.getMoveList();
+            if (list != null && list.first != null && !list.first.isEmpty()) {
+                String comment = list.first.get(list.first.size() - 1).getPostComment();
+                return comment == null ? "" : comment;
+            }
+        } catch (RuntimeException ignored) { }
+        return "";
+    }
+
+    /**
+     * Load and validate the last stable post-move snapshot. The starting FEN,
+     * pairing identities, opening plies and final FEN are all checked before the
+     * checkpoint is accepted; invalid checkpoints fall back to the assigned start.
+     */
+    private boolean restoreActiveGameCheckpoint() {
+        final JSONObject checkpoint;
+        try { checkpoint = tournament.loadActiveGameRecovery(); }
+        catch (IOException error) {
+            checkpointReadFailed = true;
+            TournamentDiagnostics.recordError("RECOVERY", "checkpoint_read_failed", error);
+            listener.onError("Could not read the saved in-progress game checkpoint. The tournament was not restarted from its opening.", error);
+            stop();
+            return false;
+        }
+        if (checkpoint == null) return false;
+        try {
+            if (checkpoint.optInt("version", 0) != 1 || checkpoint.optInt("pairingIndex", -1) != pairing.index ||
+                    !whiteEngine.id.equals(checkpoint.optString("whiteEngineId", "")) ||
+                    !blackEngine.id.equals(checkpoint.optString("blackEngineId", "")) ||
+                    !recoveryStartFen.equals(checkpoint.optString("startingFen", ""))) {
+                TournamentDiagnostics.record("RECOVERY", "stale_checkpoint_discarded", "game=" + pairing.index);
+                tournament.clearActiveGameRecovery();
+                return false;
+            }
+            JSONArray moves = checkpoint.getJSONArray("moves");
+            JSONArray comments = checkpoint.optJSONArray("comments");
+            JSONArray moveClockMs = checkpoint.optJSONArray("moveClockMs");
+            int openingCount = checkpoint.optInt("openingPlies", 0);
+            if (moves.length() > 10000 || openingCount < 0 || openingCount > moves.length())
+                throw new JSONException("Invalid saved move count");
+            String[] expectedOpening = pairing.openingSanLine == null || pairing.openingSanLine.trim().isEmpty()
+                    ? new String[0] : pairing.openingSanLine.trim().split("\\s+");
+            if (openingCount > expectedOpening.length)
+                throw new JSONException("Saved opening does not match the active pairing");
+            if (!recoveryStartFen.equals(TextIO.toFEN(game.currPos())))
+                throw new JSONException("New game did not start at the checkpoint's saved FEN");
+            recoveryMoves.clear();
+            recoveryComments.clear();
+            recoveryMoveClockMs.clear();
+            synchronized (analysisHistoryLock) {
+                positionHistory.clear(); whiteAnalysisHistory.clear(); blackAnalysisHistory.clear(); moveTimeHistory.clear();
+                openingPliesApplied = 0;
+            }
+            if (openingCount == 0) recordPosition(0);
+            for (int i = 0; i < moves.length(); i++) {
+                String san = moves.getString(i);
+                if (san == null || san.trim().isEmpty() || san.length() > 32)
+                    throw new JSONException("Invalid SAN in recovery checkpoint");
+                if (i < openingCount && !expectedOpening[i].equals(san))
+                    throw new JSONException("Saved opening line differs from the assigned opening");
+                Pair<Boolean, Move> result = game.processString(san);
+                if (result == null || !Boolean.TRUE.equals(result.first) || result.second == null)
+                    throw new JSONException("Illegal saved move at ply " + (i + 1));
+                String comment = comments != null && i < comments.length() ? comments.optString(i, "") : "";
+                if (!comment.isEmpty()) setLastMoveComment(comment);
+                long moveClock = moveClockMs != null && i < moveClockMs.length() ? moveClockMs.optLong(i, -1L) : -1L;
+                if (moveClock >= 0L) setLastMoveRemainingTimeMs((int)Math.min(Integer.MAX_VALUE, moveClock));
+                recoveryMoves.add(san);
+                recoveryComments.add(comment);
+                recoveryMoveClockMs.add(moveClock);
+                if (i + 1 == openingCount) {
+                    synchronized (analysisHistoryLock) { openingPliesApplied = openingCount; }
+                    recordPosition(0);
+                } else if (i >= openingCount) {
+                    recordPosition(0);
+                }
+            }
+            if (openingCount == moves.length() && positionHistory.isEmpty()) {
+                synchronized (analysisHistoryLock) { openingPliesApplied = openingCount; }
+                recordPosition(0);
+            }
+            String actualFen = TextIO.toFEN(game.currPos());
+            String expectedFen = checkpoint.optString("currentFen", "");
+            if (expectedFen.isEmpty() || !expectedFen.equals(actualFen))
+                throw new JSONException("Recovered position did not match the saved FEN");
+            if (usesClock()) {
+                long whiteMs = checkpoint.getLong("whiteMs");
+                long blackMs = checkpoint.getLong("blackMs");
+                int whiteMoves = checkpoint.optInt("whiteMoves", 0);
+                int blackMoves = checkpoint.optInt("blackMoves", 0);
+                clock.restoreState(whiteMs, blackMs, whiteMoves, blackMoves);
+            }
+            return true;
+        } catch (Exception invalid) {
+            TournamentDiagnostics.recordError("RECOVERY", "checkpoint_replay_rejected", invalid);
+            try { resetGameForRecoveryFallback(); }
+            catch (Exception resetError) {
+                TournamentDiagnostics.recordError("RECOVERY", "could_not_reset_after_rejected_checkpoint", resetError);
+                listener.onError("Could not reset the interrupted game after rejecting its recovery checkpoint", resetError);
+                stop();
+            }
+            recoveryMoves.clear(); recoveryComments.clear(); recoveryMoveClockMs.clear();
+            synchronized (analysisHistoryLock) {
+                positionHistory.clear(); whiteAnalysisHistory.clear(); blackAnalysisHistory.clear(); moveTimeHistory.clear();
+                openingPliesApplied = 0;
+            }
+            try { tournament.clearActiveGameRecovery(); }
+            catch (IOException clearError) { TournamentDiagnostics.recordError("RECOVERY", "invalid_checkpoint_clear_failed", clearError); }
+            return false;
+        }
+    }
+
+    /** Rebuild a clean game root after a corrupt checkpoint replay, preserving PGN tags. */
+    private void resetGameForRecoveryFallback() throws org.petero.droidfish.gamelogic.ChessParseError {
+        TimeControlData timeControl = new TimeControlData();
+        if (tournament.timeMode() == TournamentManager.TimeMode.MOVE_PERIOD)
+            timeControl.setTimeControl((int)baseTimeMs, tournament.limitValue(), (int)baseTimeMs);
+        else
+            timeControl.setTimeControl((int)baseTimeMs, 0, (int)incrementMs);
+        game = new Game(new EmptyPgnReceiver(), timeControl);
+        game.setPos(TextIO.readFEN(recoveryStartFen));
+        if (!recoveryVariantName.isEmpty()) game.tree.setTournamentVariant(recoveryVariantName);
+        game.tree.setPlayerNames(whiteEngine.displayName, blackEngine.displayName);
+        String eventType = tournament.format().name().toLowerCase(java.util.Locale.US).replace('_', ' ');
+        String pgnTimeControl = tournament.timeMode() == TournamentManager.TimeMode.MOVE_PERIOD
+                ? tournament.limitValue() + "/" + (baseTimeMs / 1000)
+                : (baseTimeMs / 1000) + "+" + String.format(java.util.Locale.US, "%g", incrementMs / 1000.0);
+        game.tree.setTournamentMetadata(tournament.pgnEventName(pairing), "DroidFish",
+                pgnRoundNumber(pairing) + "." + gameNumberInRound(pairing), eventType, pgnTimeControl);
+        game.tree.setTournamentDate(pairing.pgnDate);
+        game.tree.setTournamentOpening(currentOpeningName);
+    }
+
+    private long lastMoveRemainingTimeMs() {
+        try {
+            Pair<java.util.List<GameTree.Node>, Integer> list = game.tree.getMoveList();
+            if (list != null && list.first != null && !list.first.isEmpty()) {
+                int value = list.first.get(list.first.size() - 1).getRemainingTimeMs();
+                return value < 0 ? -1L : value;
+            }
+        } catch (RuntimeException ignored) { }
+        return -1L;
+    }
+
+    private void setLastMoveRemainingTimeMs(int remainingMs) {
+        try {
+            Pair<java.util.List<GameTree.Node>, Integer> list = game.tree.getMoveList();
+            if (list != null && list.first != null && !list.first.isEmpty())
+                list.first.get(list.first.size() - 1).setRemainingTimeMs(remainingMs);
+        } catch (RuntimeException ignored) { }
+    }
+
+    private void setLastMoveComment(String comment) {
+        try {
+            Pair<java.util.List<GameTree.Node>, Integer> list = game.tree.getMoveList();
+            if (list != null && list.first != null && !list.first.isEmpty())
+                list.first.get(list.first.size() - 1).setPostComment(comment);
+        } catch (RuntimeException ignored) { }
+    }
+
+    /** Write only a small move/FEN/clock snapshot, never the full tournament manager. */
+    private void persistActiveGameCheckpoint() {
+        if (checkpointReadFailed || !recoveryGameReadyForCheckpoint || game == null || pairing == null ||
+                recoveryStartFen == null || recoveryStartFen.isEmpty()) return;
+        long checkpointStartedNs = System.nanoTime();
+        try {
+            JSONObject checkpoint = new JSONObject();
+            checkpoint.put("version", 1);
+            checkpoint.put("pairingIndex", pairing.index);
+            checkpoint.put("whiteEngineId", whiteEngine == null ? "" : whiteEngine.id);
+            checkpoint.put("blackEngineId", blackEngine == null ? "" : blackEngine.id);
+            checkpoint.put("startingFen", recoveryStartFen);
+            checkpoint.put("currentFen", TextIO.toFEN(game.currPos()));
+            checkpoint.put("openingPlies", openingPliesApplied);
+            JSONArray moves = new JSONArray();
+            JSONArray comments = new JSONArray();
+            JSONArray moveClockMs = new JSONArray();
+            for (int i = 0; i < recoveryMoves.size(); i++) {
+                moves.put(recoveryMoves.get(i));
+                comments.put(i < recoveryComments.size() ? recoveryComments.get(i) : "");
+                moveClockMs.put(i < recoveryMoveClockMs.size() ? recoveryMoveClockMs.get(i) : -1L);
+            }
+            checkpoint.put("moves", moves);
+            checkpoint.put("comments", comments);
+            checkpoint.put("moveClockMs", moveClockMs);
+            if (usesClock() && clock != null) {
+                checkpoint.put("whiteMs", clock.remainingMs(true));
+                checkpoint.put("blackMs", clock.remainingMs(false));
+                checkpoint.put("whiteMoves", clock.movesPlayed(true));
+                checkpoint.put("blackMoves", clock.movesPlayed(false));
+            }
+            checkpoint.put("savedAt", System.currentTimeMillis());
+            tournament.saveActiveGameRecovery(checkpoint);
+            long elapsedMs = (System.nanoTime() - checkpointStartedNs) / 1_000_000L;
+            TournamentDiagnostics.record("RECOVERY", "checkpoint_persisted", "game=" + pairing.index +
+                    " plies=" + recoveryMoves.size() + " elapsedMs=" + elapsedMs);
+        } catch (Exception error) {
+            TournamentDiagnostics.recordError("RECOVERY", "checkpoint_write_failed", error);
+        }
     }
 
     private String currentPgnMoves() {
@@ -1186,6 +1452,8 @@ public final class TournamentRunner {
                         " elapsedMs=" + pgnBuildMs + " chars=" + completedPgn.length());
                 long saveStartNs = System.nanoTime();
                 tournament.recordResultAndSelectNext(completedIndex, outcome, completedPgn, completedWhiteEval, completedBlackEval);
+                try { tournament.clearActiveGameRecovery(); }
+                catch (IOException clearError) { TournamentDiagnostics.recordError("RECOVERY", "completed_checkpoint_clear_failed", clearError); }
                 gameResultCommittedNs = System.nanoTime();
                 long pendingToCommitMs = gameResultPendingNs == 0L ? -1L :
                         Math.max(0L, (gameResultCommittedNs - gameResultPendingNs) / 1_000_000L);

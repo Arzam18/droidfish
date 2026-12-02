@@ -864,8 +864,6 @@ public final class TournamentManager {
             try {
                 JSONObject archivedRoot = TournamentStorage.readCompletedRoot(context, fileName);
                 TournamentManager archived = new TournamentManager(context, archivedRoot, fileName);
-                archived.setTournamentElapsedMs(TournamentStorage.readCompletedElapsedCheckpoint(
-                        context, fileName, archived.tournamentElapsedMs()));
                 // User-archived unfinished tournaments are deliberately view-only while
                 // they remain in completed/. Completion is no longer a ZIP prerequisite.
                 TournamentDiagnostics.record("RESTORE", "completed_archive_restored", "file=" + fileName);
@@ -880,8 +878,6 @@ public final class TournamentManager {
             try {
                 JSONObject activeRoot = TournamentStorage.readActiveRoot(context, fileName);
                 TournamentManager active = new TournamentManager(context, activeRoot, fileName);
-                active.setTournamentElapsedMs(TournamentStorage.readElapsedCheckpoint(
-                        context, fileName, active.tournamentElapsedMs()));
                 if (active.isComplete() && !TournamentStorage.isManuallyKeptActive(context, fileName)) {
                     // Retry automatic archival when a prior completion save could not
                     // publish its ZIP (for example, transient storage pressure). The
@@ -1264,6 +1260,13 @@ public final class TournamentManager {
                 deleted = true;
             }
             deleted |= deleteTournamentSidecars(context.getFilesDir(), fileName);
+            for (String suffix : new String[] { ".active-game-recovery", ".active-game-recovery.tmp", ".active-game-recovery.bak" }) {
+                File recovery = new File(context.getFilesDir(), fileName + suffix);
+                if (recovery.exists()) {
+                    if (!recovery.delete()) throw new IOException("Could not delete tournament recovery checkpoint: " + recovery.getAbsolutePath());
+                    deleted = true;
+                }
+            }
             deleted |= deleteTournamentSidecars(externalTournamentDirectory(context), fileName);
             deleted |= deleteTournamentSidecars(appExternalTournamentDirectory(context), fileName);
         } catch (SecurityException e) {
@@ -1291,6 +1294,102 @@ public final class TournamentManager {
     }
 
     public synchronized String savedFileName() { return fileName; }
+
+    /**
+     * Read the small in-progress game checkpoint. This is deliberately separate
+     * from the modular tournament generation: it is updated after completed
+     * moves and must not serialize/rewrite the tournament schedule or old PGNs.
+     */
+    public synchronized JSONObject loadActiveGameRecovery() throws IOException {
+        if (!isTournamentFileName(fileName)) throw new IOException("Invalid tournament recovery name");
+        File primary = new File(context.getFilesDir(), fileName + ".active-game-recovery");
+        File backup = new File(context.getFilesDir(), fileName + ".active-game-recovery.bak");
+        JSONObject value = readRecoveryObject(primary);
+        if (value != null) return value;
+        value = readRecoveryObject(backup);
+        if (value != null) {
+            TournamentDiagnostics.record("RECOVERY", "checkpoint_backup_used", "file=" + fileName);
+            return value;
+        }
+        return null;
+    }
+
+    private JSONObject readRecoveryObject(File file) throws IOException {
+        if (file == null || !file.isFile() || file.length() <= 0L || file.length() > 4L * 1024L * 1024L)
+            return null;
+        try (FileInputStream input = new FileInputStream(file);
+             ByteArrayOutputStream output = new ByteArrayOutputStream()) {
+            byte[] buffer = new byte[4096];
+            int count;
+            while ((count = input.read(buffer)) != -1) output.write(buffer, 0, count);
+            return new JSONObject(new String(output.toByteArray(), Charset.forName("UTF-8")));
+        } catch (JSONException | RuntimeException invalid) {
+            TournamentDiagnostics.recordError("RECOVERY", "checkpoint_invalid " + file.getName(), invalid);
+            return null;
+        }
+    }
+
+    /** Atomically publish a compact in-progress game checkpoint with a fallback copy. */
+    public synchronized void saveActiveGameRecovery(JSONObject checkpoint) throws IOException {
+        if (!isTournamentFileName(fileName)) throw new IOException("Invalid tournament recovery name");
+        if (checkpoint == null) throw new IOException("Missing tournament recovery checkpoint");
+        File directory = context.getFilesDir();
+        File target = new File(directory, fileName + ".active-game-recovery");
+        File temporary = new File(directory, fileName + ".active-game-recovery.tmp");
+        File backup = new File(directory, fileName + ".active-game-recovery.bak");
+        byte[] bytes = checkpoint.toString().getBytes(Charset.forName("UTF-8"));
+        if (bytes.length > 4 * 1024 * 1024)
+            throw new IOException("Tournament recovery checkpoint exceeds the 4 MiB safety limit");
+        try (FileOutputStream output = new FileOutputStream(temporary, false)) {
+            output.write(bytes);
+            output.flush();
+            output.getFD().sync();
+        }
+        // Preserve a usable backup when the primary is missing/corrupt. This can
+        // happen after an earlier interrupted publication; never delete the only
+        // readable checkpoint before the replacement has been published.
+        boolean primaryUsable = readRecoveryObject(target) != null;
+        boolean backupUsable = readRecoveryObject(backup) != null;
+        boolean movedPrimary = false;
+        if (target.exists() && primaryUsable) {
+            if (backup.exists() && !backup.delete()) {
+                temporary.delete();
+                throw new IOException("Could not rotate previous tournament recovery checkpoint");
+            }
+            if (!target.renameTo(backup)) {
+                temporary.delete();
+                throw new IOException("Could not preserve previous tournament recovery checkpoint");
+            }
+            movedPrimary = true;
+        } else if (target.exists()) {
+            if (!target.delete()) {
+                temporary.delete();
+                throw new IOException("Could not remove an invalid primary recovery checkpoint");
+            }
+        } else if (backup.exists() && !backupUsable) {
+            if (!backup.delete()) {
+                temporary.delete();
+                throw new IOException("Could not remove an invalid backup recovery checkpoint");
+            }
+        }
+        if (!temporary.renameTo(target)) {
+            if (movedPrimary && !backup.renameTo(target))
+                throw new IOException("Could not publish or restore tournament recovery checkpoint");
+            temporary.delete();
+            throw new IOException("Could not publish tournament recovery checkpoint");
+        }
+        if (backup.exists()) backup.delete();
+    }
+
+    public synchronized void clearActiveGameRecovery() throws IOException {
+        File directory = context.getFilesDir();
+        String[] suffixes = { ".active-game-recovery", ".active-game-recovery.tmp", ".active-game-recovery.bak" };
+        for (String suffix : suffixes) {
+            File file = new File(directory, fileName + suffix);
+            if (file.exists() && !file.delete())
+                throw new IOException("Could not remove tournament recovery checkpoint: " + file.getName());
+        }
+    }
 
     private void generateCupInitialStage() {
         cupMatches.clear(); pairings.clear(); cupNextMatchNumber = 1; cupNextGameNumber = 1;
@@ -1865,13 +1964,6 @@ public final class TournamentManager {
     /** Total active-play duration accumulated across pauses and app restarts. */
     public synchronized long tournamentElapsedMs() { return tournamentElapsedMs; }
     public synchronized void setTournamentElapsedMs(long elapsedMs) { tournamentElapsedMs = Math.max(tournamentElapsedMs, Math.max(0L, elapsedMs)); }
-
-    /** Lightweight checkpoint for the elapsed clock; does not rebuild tournament modules. */
-    public void saveElapsedCheckpoint() throws IOException, JSONException {
-        final long elapsed;
-        synchronized (this) { elapsed = tournamentElapsedMs; }
-        TournamentStorage.saveElapsedCheckpoint(context, fileName, elapsed);
-    }
     public synchronized boolean hasAnomalyRuleSettings() { return anomalyRuleSettingsSaved; }
     /** Save the automatic-rule start move once per tournament; older JSON receives setup defaults on resume. */
     public synchronized void setAnomalyRuleSettingsIfMissing(boolean enabled, int startFullMove, int maximumFullMoves) throws IOException, JSONException {
@@ -1940,11 +2032,6 @@ public final class TournamentManager {
 
     /** Initialize stable assignments for every PGN opening (or empty assignments when no book is selected). */
     public void prepareOpeningAssignments() throws IOException, JSONException {
-        prepareOpeningAssignments(true);
-    }
-
-    /** Allow the runner to batch opening metadata with the scheduled PGN date in one durable commit. */
-    public boolean prepareOpeningAssignments(boolean persist) throws IOException, JSONException {
         boolean changed = false;
         synchronized (this) {
         // Splitting this 3+ MB string separately for every scheduled game used to
@@ -1989,8 +2076,7 @@ public final class TournamentManager {
             }
         }
         }
-        if (changed && persist) save();
-        return changed;
+        if (changed) save();
     }
 
     private void assignPgnOpeningsInMemory() {
@@ -2024,16 +2110,10 @@ public final class TournamentManager {
 
     /** Store the actual BIN line chosen the first time a pairing runs; never redraw it on replay. */
     public void setPairingOpeningIfMissing(int index, List<String> sanMoves, String name) throws IOException, JSONException {
-        setPairingOpeningIfMissing(index, sanMoves, name, true);
-    }
-
-    /** Persist can be deferred until other per-game start metadata has been prepared. */
-    public boolean setPairingOpeningIfMissing(int index, List<String> sanMoves, String name,
-                                              boolean persist) throws IOException, JSONException {
         boolean changed = false;
         synchronized (this) {
             Pairing p = pairings.get(index);
-            if (p.openingAssigned) return false;
+            if (p.openingAssigned) return;
             String line = joinSan(sanMoves == null ? Collections.emptyList() : sanMoves);
             String label = name == null || name.trim().isEmpty() ? "Starting position" : name.trim();
             // The repeat-opening option pairs adjacent color-reversal games. Whichever
@@ -2061,23 +2141,11 @@ public final class TournamentManager {
                 }
             }
         }
-        if (changed && persist) save();
-        return changed;
-    }
-
-    /** True when the selected pairing needs a stable PGN date written into the next metadata commit. */
-    public synchronized boolean needsPairingPgnDate(int index) {
-        Pairing p = pairings.get(index);
-        return p.pgnDate == null || !p.pgnDate.matches("\\d{4}\\.\\d{2}\\.\\d{2}");
+        if (changed) save();
     }
 
     /** Original PGN date is reused when a scheduled game is replayed, replacing the same record. */
     public String ensurePairingPgnDate(int index) throws IOException, JSONException {
-        return ensurePairingPgnDate(index, true);
-    }
-
-    /** Resolve the stable date now, with optional deferred persistence for startup batching. */
-    public String ensurePairingPgnDate(int index, boolean persist) throws IOException, JSONException {
         String result;
         boolean changed = false;
         synchronized (this) {
@@ -2093,7 +2161,7 @@ public final class TournamentManager {
             }
             result = p.pgnDate;
         }
-        if (changed && persist) save();
+        if (changed) save();
         return result;
     }
 

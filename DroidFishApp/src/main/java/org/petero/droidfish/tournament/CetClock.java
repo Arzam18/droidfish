@@ -120,6 +120,23 @@ public final class CetClock {
         return elapsed >= remaining[activeSide];
     }
 
+    /** Number of completed moves by the selected side, for crash recovery. */
+    public synchronized int movesPlayed(boolean white) { return movesPlayed[white ? 0 : 1]; }
+
+    /** Restore a stable post-move clock snapshot; downtime is not charged. */
+    public synchronized void restoreState(long whiteMs, long blackMs,
+                                          int whiteMoves, int blackMoves) {
+        if (whiteMs < 0 || blackMs < 0) throw new IllegalArgumentException("Restored clock values must be non-negative");
+        running = false;
+        activeSide = -1;
+        turnStartedNs = 0L;
+        lastTurnElapsedMs = 0L;
+        remaining[0] = whiteMs;
+        remaining[1] = blackMs;
+        movesPlayed[0] = Math.max(0, whiteMoves);
+        movesPlayed[1] = Math.max(0, blackMoves);
+    }
+
     public synchronized long remainingMs(boolean white) {
         int side = white ? 0 : 1;
         long value = remaining[side];
