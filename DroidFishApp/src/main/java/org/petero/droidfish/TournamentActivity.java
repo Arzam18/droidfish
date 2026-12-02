@@ -69,6 +69,7 @@ import org.petero.droidfish.gamelogic.SearchListener;
 import org.petero.droidfish.gamelogic.SearchListener.PvInfo;
 import org.petero.droidfish.gamelogic.Move;
 
+import java.io.FileInputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.nio.charset.Charset;
